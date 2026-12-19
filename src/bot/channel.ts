@@ -85,7 +85,7 @@ function navigationKey(key: string): boolean {
   const payload = /^card:[^:]+:[^:]+:[^|]*\|[^|]*\|[^|]*\|(.*)$/.exec(key)?.[1];
   if (!payload) return /^card:[^:]+:[^:]+:select_static\|panel_(host|project)\|/.test(key);
   const cmd = /"cmd":"([a-z.]+)"/.exec(payload)?.[1] ?? '';
-  return /^(history\.(nav|current)|panel\.(host|project|home|back|refresh|work|preview)|projects(\.(host|page|refresh))?|project\.(sessions|status|open|use|work)|sessions(\.(search|page|refresh))?|session\.(detail|open)|archived(\.(page|detail))?|tasks|task\.detail|help|status|welcome|new|sync|remote\.page)$/.test(cmd)
+  return /^(history\.(nav|current)|panel\.(host|project|home|back|refresh|work|preview|chat|create|page|switch|retry|sessions|manage|picker)|projects(\.(host|page|refresh))?|project\.(sessions|status|open|use|work)|sessions(\.(search|page|refresh))?|session\.(detail|open)|archived(\.(page|detail))?|tasks|task\.detail|help|status|welcome|new|sync|remote\.page)$/.test(cmd)
     || (cmd === 'session' && /"arg":"new"/.test(payload))
     || (cmd === 'remote.action' && /"arg":"[^ "]+ (sessions(\.(page|refresh|search))?|session\.(detail|open)|new|sync|status|tasks)( |")/.test(payload))
     || /^card:[^:]+:[^:]+:select_static\|panel_(host|project)\|/.test(key);
@@ -105,6 +105,7 @@ interface QueuedRoute {
   projectKey: string;
   session?: string;
   grant?: symbol;
+  selectionVersion?: symbol;
   groupTopic?: string;
   dmQuote?: QuotedContext;
 }
@@ -114,9 +115,14 @@ function dmSelection(workspaces: WorkspaceStore, sessions: SessionStore, scope: 
   const cwd = workspaces.cwdFor(scope);
   return {
     cwd, host: workspaces.selectedHost(scope) ?? 'local', currentTask,
+    browsing: workspaces.isBrowsing(scope), selectionVersion: workspaces.selectionVersion(scope),
     grant: cwd ? workspaces.remoteGrant(scope, cwd) : undefined,
     session: cwd ? sessions.resumeFor(scope, cwd) : undefined,
   };
+}
+
+function dmReady(workspaces: WorkspaceStore, scope: string, version: symbol | undefined): boolean {
+  return !workspaces.isBrowsing(scope) && workspaces.selectionVersion(scope) === version;
 }
 
 function remoteText(msg: NormalizedMessage): boolean {
@@ -625,6 +631,18 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   const rejectMessage = async (markdown: string) => {
     await channel.send(msg.chatId, { markdown }, { replyTo: msg.messageId, ...(threadScoped ? { replyInThread: true } : {}) });
   };
+  if (received) {
+    const current = dmSelection(workspaces, sessions, scope);
+    // Commands remain available while the owner is choosing a session.
+    // Text received during that window cannot become a new task afterwards.
+    if (received.browsing || current.browsing)
+      return rejectMessage('请先点一个会话标题或「新会话」，再发送消息。');
+    if (received.selectionVersion !== current.selectionVersion ||
+        received.host !== current.host || received.cwd !== current.cwd ||
+        received.grant !== current.grant || received.session !== current.session) {
+      return rejectMessage('项目或会话已变更。请确认当前会话后重发。');
+    }
+  }
   const steering = msg.content.trimStart().startsWith('!');
   const receivedTask = received?.currentTask ?? deps.group?.currentTask;
   const sameSteeringTask = () => {
@@ -637,16 +655,9 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return rejectMessage('当前没有可调整的运行中任务，未提交调整。');
   if (project && !topicBinding) {
     if (!await canStartTopic(channel,msg)) {
-      return rejectMessage('未启动任务。请在「Codex 工作话题」中回复，或从工作台点「查看会话」或「新建话题」。');
+      return rejectMessage('未启动任务。请回复「Codex 工作话题」，或私聊机器人发「项目」，选好项目后点会话标题直接聊。');
     }
     if (deps.shutdown.aborted || !currentGroup()) return;
-  }
-  if (received) {
-    const current = dmSelection(workspaces, sessions, scope);
-    if (received.host !== current.host || received.cwd !== current.cwd ||
-        received.grant !== current.grant || received.session !== current.session) {
-      return rejectMessage('项目或会话已变更。请确认当前会话后重发。');
-    }
   }
   let executionProject = project;
   // In a verified private group the group binding is the grant. Never use a
@@ -687,7 +698,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       }
       if (!received.grant) return rejectMessage('当前仅浏览服务器项目。请点「私聊使用」，或发送 /sessions 选择要继续的会话。');
       const remote = await projectCatalog?.get(keyForRoute(selected));
-      if (!remote || remote.cwd !== selected || !matchesRemote(workspaces, scope, remote, received.grant) ||
+      if (!dmReady(workspaces, scope, received.selectionVersion) ||
+          !remote || remote.cwd !== selected || !matchesRemote(workspaces, scope, remote, received.grant) ||
           received.session !== sessions.resumeFor(scope, selected) || !isProjectAllowed(controls.cfg, remote.projectKey, msg.senderId)) {
         return rejectMessage('服务器、项目或会话已变更，未发送任务。请重新选择。');
       }
@@ -711,7 +723,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       if (sessions.getRaw(scope)?.sessionId && !received.session) {
         return rejectMessage('已绑定的会话不属于此服务器项目。请重新选择会话，或发送 /new。');
       }
-      queuedRoute.set(msg, { cwd: selected, projectKey: remote.projectKey, session: received.session, grant: received.grant });
+      queuedRoute.set(msg, { cwd: selected, projectKey: remote.projectKey, session: received.session,
+        grant: received.grant, selectionVersion: received.selectionVersion });
       pending.push(scope, msg);
       return;
     }
@@ -731,6 +744,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   }
 
   const localStillSelected = () => !deps.shutdown.aborted && (project ? currentGroup() : !!received && (
+    dmReady(workspaces, scope, received.selectionVersion) &&
     received.host === 'local' && received.cwd === executionProject?.cwd && !!received.cwd &&
     (workspaces.selectedHost(scope) ?? 'local') === 'local' && workspaces.cwdFor(scope) === received.cwd &&
     received.session === sessions.resumeFor(scope, received.cwd) &&
@@ -769,6 +783,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     cwd: requireTestRoot(executionProject.cwd), projectKey: executionProject.projectKey,
     session: project ? topicBinding?.codexThreadId : sessions.resumeFor(scope, executionProject.cwd),
     groupTopic: project ? msg.threadId : undefined,
+    selectionVersion: received?.selectionVersion,
     dmQuote,
   });
   const size = pending.push(scope, msg);
@@ -889,9 +904,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   }, {replyTo:lastMsg.messageId, ...(group ? {replyInThread:true} : {})});
   await checkRecipient(channel,chatId);
   if (deps.shutdown.aborted) return;
-  if (batch.some(msg => {
+  if ((!group && !dmReady(workspaces, scope, ticket.selectionVersion)) || batch.some(msg => {
     const route = queuedRoute.get(msg);
-    return !route || route.grant !== ticket.grant || route.cwd !== ticket.cwd ||
+    return !route || route.selectionVersion !== ticket.selectionVersion ||
+      route.grant !== ticket.grant || route.cwd !== ticket.cwd ||
       route.projectKey !== ticket.projectKey || route.session !== ticket.session ||
       msg.senderId !== requireOwner(controls.cfg) || msg.chatId !== chatId ||
       route.groupTopic !== ticket.groupTopic || (remote && !remoteText(msg)) ||
@@ -982,7 +998,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   if (!project || project.cwd !== ticket.cwd || project.projectKey !== ticket.projectKey ||
       resumeFrom !== ticket.session || (topicBinding && (topicBinding.projectKey !== ticket.projectKey ||
       topicBinding.createdBy !== requireOwner(controls.cfg))) ||
-      (!boundProject && (mode !== 'p2p' || scope !== chatId || workspaces.cwdFor(scope) !== ticket.cwd))) {
+      (!boundProject && (mode !== 'p2p' || scope !== chatId || workspaces.cwdFor(scope) !== ticket.cwd ||
+        !dmReady(workspaces, scope, ticket.selectionVersion)))) {
     await changed();
     return;
   }

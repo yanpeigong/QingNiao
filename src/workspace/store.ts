@@ -5,7 +5,7 @@ import { log } from '../core/logger';
 import { remoteInfo, routeToken } from '../project/routes';
 
 interface WorkspaceData {
-  chats: Record<string, { cwd?: string; host?: string }>;
+  chats: Record<string, { cwd?: string; host?: string; browsing?: boolean }>;
   named: Record<string, string>;
 }
 
@@ -13,6 +13,8 @@ export class WorkspaceStore {
   private data: WorkspaceData = { chats: {}, named: {} };
   private saving: Promise<void> = Promise.resolve();
   private readonly path: string;
+  // A round-trip to the same directory must still invalidate earlier input.
+  private readonly selections = new Map<string, symbol>();
   // The project may be restored after a restart. Permission to send work to
   // it must come from a fresh owner action and is never serialized.
   private readonly remoteGrants = new Map<string, { token: string; id: symbol }>();
@@ -27,6 +29,7 @@ export class WorkspaceStore {
 
   async load(): Promise<void> {
     this.clearRemoteGrants();
+    this.selections.clear();
     try {
       const text = await readFile(this.path, 'utf8');
       const parsed = JSON.parse(text) as Partial<WorkspaceData>;
@@ -48,16 +51,39 @@ export class WorkspaceStore {
     return this.data.chats[chatId]?.host;
   }
 
+  isBrowsing(chatId: string): boolean {
+    return this.data.chats[chatId]?.browsing === true;
+  }
+
+  selectionVersion(chatId: string): symbol | undefined {
+    return this.selections.get(chatId);
+  }
+
+  private select(chatId: string, next: WorkspaceData['chats'][string]): void {
+    this.selections.set(chatId, Symbol('selection'));
+    this.data.chats[chatId] = next;
+    this.schedulePersist();
+  }
+
   selectHost(chatId: string, host: string): void {
     this.remoteGrants.delete(chatId);
-    this.data.chats[chatId] = { host };
-    this.schedulePersist();
+    this.select(chatId, { host });
   }
 
   setCwd(chatId: string, cwd: string): void {
     this.remoteGrants.delete(chatId);
-    this.data.chats[chatId] = { ...this.data.chats[chatId], cwd };
-    this.schedulePersist();
+    this.select(chatId, { ...this.data.chats[chatId], cwd, browsing: undefined });
+  }
+
+  browse(chatId: string, cwd: string): void {
+    this.remoteGrants.delete(chatId);
+    this.select(chatId, { ...this.data.chats[chatId], cwd, browsing: true });
+  }
+
+  setReady(chatId: string, cwd: string): void {
+    const selected = this.data.chats[chatId];
+    if (!selected || selected.cwd !== cwd) return;
+    this.select(chatId, { ...selected, browsing: undefined });
   }
 
   enableRemote(chatId: string, cwd: string): void {

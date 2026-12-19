@@ -9,6 +9,8 @@ export interface HistoryCardData {
   live: boolean;
   preview?: boolean;
   historyOnly?: boolean;
+  direct?: boolean;
+  inline?: boolean;
   expanded?: { turn: number; part: number };
   notice?: string;
 }
@@ -147,6 +149,10 @@ export function historyCard(data: HistoryCardData): object {
   if (!archived && preview && !data.historyOnly) controls.push(button('继续此会话', 'resume', 'primary'));
   controls.push(expanded ? button('回到最新', 'latest') : button('刷新', 'refresh'));
   if (!archived) controls.push(live ? button('暂停同步', 'stop') : button('开启同步', 'start'));
+  if (data.direct && (!expanded || data.inline)) controls.push({
+    tag:'button', text:plain('换会话'), type:'default', width:'fill',
+    behaviors:[{type:'callback',value:{cmd:'panel.sessions',arg:revision}}],
+  });
   elements.push(row(controls));
 
   const status = archived ? '归档只读' : live ? '同步中' : '未同步';
@@ -182,7 +188,7 @@ export function historyCard(data: HistoryCardData): object {
     schema: '2.0',
     config: {
       update_multi: true, width_mode: 'default', enable_forward: false,
-      summary: { content: 'Codex 对话历史' },
+      summary: { content: data.inline ? 'Codex 项目面板' : 'Codex 对话历史' },
     },
     header: {
       template: 'blue', title: plain('对话历史 · ' + (line(data.title, 38) || '未命名会话')),

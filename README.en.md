@@ -1,0 +1,94 @@
+<p align="center">
+  <img src="docs/assets/qingniao.png" width="156" height="156" alt="A blue-green bird flying toward a vermilion sun">
+</p>
+
+<h1 align="center">QingNiao · 青鸟</h1>
+
+<p align="center">Continue your Codex conversations from Feishu on your phone.</p>
+
+<p align="center">
+  <a href="README.md">简体中文</a> · <strong>English</strong>
+</p>
+
+<p align="center">
+  Mount Peng is only a little way from here.<br>
+  Dear bluebird, fly there and see how my beloved fares.<br>
+  <sub>After Li Shangyin · <em>Untitled</em> · Tang dynasty</sub>
+</p>
+
+<p align="center">
+  <a href="#continue-a-conversation-in-feishu">Using Feishu</a> ·
+  <a href="#run-on-your-mac">Setup</a> ·
+  <a href="#where-your-messages-go">Privacy</a> ·
+  <a href="AGENT_INSTALL.md">Configuration guide (中文)</a>
+</p>
+
+**The poet sent a bluebird to Mount Peng. Mine flies back to my desk.**
+
+You’re halfway down the street when you remember the tests you started before leaving. You open Feishu on your phone and ask Codex how they went. One failed. You send a note back.
+
+> Run just that test again. Leave the code as it is for now.
+
+QingNiao is a personal messenger between Feishu and Codex. It runs on your Mac and lets you continue a conversation on that Mac or an authorized SSH server. From your phone, you can read earlier messages, give the next instruction, and decide whether to approve an action.
+
+## Continue a conversation in Feishu
+
+1. **Choose a project.** Send `项目` (Projects) in a direct message to the bot. Select **本地 Mac** (Local Mac) or an SSH server, then pick a project.
+2. **Open a conversation.** Tap its title to read the history in the card. To start fresh, tap **新会话** (New conversation).
+3. **Reply in the card.** Type your message and tap **发送** (Send). The same card updates with your question, progress, and the reply.
+
+Tap **换会话** (Switch conversation) to replace the conversation on the card. You can return to it later. If you use Feishu’s regular message box instead, your messages and the bot’s replies stay in the chat timeline.
+
+| Action | Control |
+| --- | --- |
+| Browse history or read a long reply | Tap **更早对话** (Earlier messages) or **展开全文** (Show full text) |
+| Catch up after reading older messages | Tap **回到最新** (Back to latest) to return to live updates |
+| Check the connection without starting a task | Send `/status` in the card |
+| List tasks or request a stop | Send `/tasks` or `/stop` in the regular message box |
+| Keep one project in its own private group | Send `项目群` (Project group) and use a separate topic for each conversation |
+
+The card accepts up to 1,000 characters per message and shows up to 10 turns per page. QingNiao checks the current conversation for updates about every five seconds. Requests for approval or additional input appear in separate cards.
+
+## Run on your Mac
+
+This macOS build is for **one owner**. Keep the Mac awake, online, and running the bridge. QingNiao opens an outbound WebSocket connection to Feishu, so you don’t need a public endpoint.
+
+### Build and test
+
+Use Node.js 24, pnpm 10, and Python 3. The tests use temporary projects and simulated hosts. You can run them without a Feishu account or a live server.
+
+```bash
+git clone https://github.com/yanpeigong/QingNiao.git
+cd QingNiao
+pnpm install --frozen-lockfile
+pnpm check
+```
+
+### Connect for the first time
+
+This build expects **exactly 21 authorized local project directories**. Sign in to Codex in ChatGPT for macOS and prepare the private `.tools/project-roots.json` file using the [configuration guide in Chinese](AGENT_INSTALL.md). Cloning this repository grants no project access.
+
+```bash
+node dist/cli.js setup
+node dist/cli.js run --skip-check-lark-cli
+```
+
+Scan the QR code with your own Feishu account during setup. Once the bridge is online, send `项目` to the bot. On a Mac you’ve already configured, skip the setup command.
+
+### Remote projects
+
+Register the SSH connection and project in Codex on your Mac, then configure the [approved hosts and directories (中文)](AGENT_INSTALL.md#远程项目). QingNiao checks project discovery, history access, and task execution separately. A project marked **只读** (Read-only) lets you browse history but cannot run tasks.
+
+To run remote tasks, use the same ChatGPT account and workspace on both hosts. The server must support a restricted sandbox. Remote tasks currently accept text only.
+
+## Where your messages go
+
+- **Feishu** receives the messages you send and the history, progress, and replies displayed in cards. Switching conversations changes the view. Previously delivered messages may remain in Feishu.
+- **Your Mac** stores app credentials, project permissions, and conversation bindings. The bot accepts actions only from the registered owner. It also checks the owner and membership of private project groups.
+- **Codex** runs tasks on the selected host in the selected directory. QingNiao checks the destination again before execution. If the SSH connection fails, it won’t run the task locally.
+
+Keep secrets, logs, project lists, and conversation data out of version control. See the [security policy](SECURITY.md).
+
+## Acknowledgments
+
+QingNiao builds on [lengjingxu/feishu-codex-bridge](https://github.com/lengjingxu/feishu-codex-bridge/tree/3efac229e589b73ce86bf0751ddcda7dfa73a2fa) and retains the upstream copyright notice under the [MIT license](LICENSE).

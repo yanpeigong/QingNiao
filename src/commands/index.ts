@@ -373,6 +373,15 @@ async function showChat(ctx: CommandContext, options: {
   edit?: boolean; cwd?: string; list?: ChatList; note?: string;
 } = {}) {
   if (!isDm(ctx) || ctx.scope !== ctx.msg.chatId || ctx.msg.threadId || ctx.msg.senderId !== requireOwner(ctx.controls.cfg)) return;
+  const desk = historyFor(ctx.channel);
+  const existing = !options.edit && !ctx.fromCardAction ? desk.readerId(ctx.scope) : undefined;
+  if (!options.edit && !ctx.fromCardAction && ctx.workspaces.cwdFor(ctx.scope)) {
+    if (ctx.activeRuns.has(ctx.scope) || (ctx.pending && !ctx.pending.idle(ctx.scope)))
+      return reply(ctx, '请等待本轮结束后再切换会话。');
+    const path = ctx.workspaces.cwdFor(ctx.scope)!;
+    clearPrivateSession(ctx);
+    ctx.workspaces.browse(ctx.scope, path);
+  }
   const view = beginLiveView(ctx.channel);
   const index = panelIndex(ctx);
   const version = ctx.workspaces.selectionVersion(ctx.scope);
@@ -381,7 +390,7 @@ async function showChat(ctx: CommandContext, options: {
   const current = () => view.current() && version === ctx.workspaces.selectionVersion(ctx.scope) &&
     selectedHost(ctx) === host && isDm(ctx) && ctx.msg.senderId === requireOwner(ctx.controls.cfg) &&
     (!cwd || ctx.workspaces.cwdFor(ctx.scope) === cwd);
-  let id = options.edit ? ctx.msg.messageId : '';
+  let id = options.edit ? ctx.msg.messageId : (existing ?? '');
   const data = async () => {
     const fresh = refreshRemoteProjects();
     const projects = await availableProjects(ctx);
@@ -398,7 +407,7 @@ async function showChat(ctx: CommandContext, options: {
     if (id) {
       await afterCardAck(ctx);
       if (!current()) return;
-      try { await ctx.channel.updateCard(id, card); }
+      try { await desk.patch(id, card, current); }
       catch { id = ''; }
     }
     if (!id && current()) {
@@ -447,7 +456,7 @@ async function chatAction(ctx: CommandContext, args: string, state?: PanelState)
   if (/^sessions [a-f0-9]{20}$/.test(args)) {
     if (ctx.activeRuns.has(scope)) return reply(ctx, '当前任务还在运行，结束后即可切换。');
     const version = workspaces.selectionVersion(scope);
-    await historyFor(ctx.channel).releaseCard(scope, ctx.msg.messageId);
+    if (!await historyFor(ctx.channel).releaseCard(scope, ctx.msg.messageId, args.split(' ')[1]!)) return;
     if (version !== workspaces.selectionVersion(scope) || ctx.activeRuns.has(scope)) return;
     if (cwd) {
       clearPrivateSession(ctx);
@@ -1226,7 +1235,7 @@ async function dispatchPrivate(cmd: string, args: string, ctx: CommandContext): 
   try {
     if (cmd === 'panel' && dm) return await panelAction(ctx,args);
     if (cmd === 'help') return reply(ctx, dm
-      ? '发「项目」，选主机和项目，点会话标题就能看到历史并直接聊天。点「新会话」从头开始。\n发「会话」切换，发「历史」重看记录。用 /sessions 关键词 搜索会话。\n/status 查看进度 · /stop 停止任务 · /history stop 暂停同步\n需要独立的项目群时发「项目群」。'
+      ? '发「项目」，选主机和项目，点会话标题查看历史。在卡片内输入并点「发送」，换会话时整张卡片随之切换。点「新会话」从头开始。\n发「会话」切换，发「历史」重看记录。用 /sessions 关键词 搜索会话。\n/status 查看进度 · /stop 停止任务 · /history stop 暂停同步\n需要独立的项目群时发「项目群」。'
       : '在工作话题里发「历史」查看对话并同步，/history stop 暂停同步。\n发「工作台」打开项目菜单，发「会话」选择已有会话，发「新建话题」开始新任务。在对应话题内回复需求。\n/status 查看状态 · /tasks 任务 · /stop 停止 · /sync 刷新\n切换项目请私聊机器人。');
     if (dm && (cmd === 'projects' || cmd === 'welcome')) return await privateProjects(ctx, args);
     if (dm && cmd === 'sessions' && !args && !ctx.fromCardAction && ['会话','切换会话','查看会话'].includes(ctx.msg.content.trim()))
@@ -1372,6 +1381,9 @@ async function projectCommand(ctx: CommandContext, project: Project, cmd: string
     ctx.sessions.clear(ctx.scope);
     ctx.workspaces.setReady(ctx.scope, project.cwd);
     if (ctx.panelSource) {
+      if (ctx.agent.readHistory && await historyFor(ctx.channel).open(ctx, {
+        project, session: '', title: '新会话', draft: true,
+      })) return;
       const list = panelIndex(ctx).get(ctx.msg.messageId)?.list;
       return showChat(ctx, { edit: true, cwd: project.cwd, list, note: '已准备好新会话，直接发送第一条消息即可。' });
     }

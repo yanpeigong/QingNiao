@@ -270,6 +270,58 @@ describe('HistoryDesk', () => {
     expect(await f.tap('expand 0 0')).toBe('done');
   });
 
+  it('prevents a late previous edit and its switch button from replacing the current session', async () => {
+    const f = fixture();
+    const ctx = {...f.click, panelSource:true};
+    await f.desk.open(ctx, f.target);
+    const oldRevision = f.arg('refresh').split(' ')[1]!;
+    let finish!: () => void;
+    const publish = f.updateCard.getMockImplementation()!;
+    f.updateCard.mockImplementationOnce(async (id, card) => {
+      await new Promise<void>(resolve => { finish = resolve; });
+      await publish(id, card);
+    });
+    f.state.latest = page(local, 'late edit');
+    await vi.advanceTimersByTimeAsync(5000);
+    f.desk.clear(f.chat);
+    f.state.session = 'next';
+    f.state.latest = {...page(local, 'next reply'), threadId:'next'};
+    const next = f.desk.open(ctx, {...f.target, session:'next'});
+    await vi.advanceTimersByTimeAsync(10);
+    expect(f.desk.hasCard(f.chat, 'om_history')).toBe(true);
+    expect(f.updateCard).toHaveBeenCalledTimes(2);
+    finish();
+    expect(await next).toBe(true);
+    expect(f.card()).toContain('next reply');
+    expect(f.card()).not.toContain('late edit');
+    const revision = f.arg('refresh').split(' ')[1]!;
+    expect(await f.desk.releaseCard(f.chat, 'om_history', oldRevision)).toBe(false);
+    expect(await f.desk.releaseCard(f.chat, 'om_other', revision)).toBe(false);
+    expect(f.desk.claim(f.chat, owner, 'om_history', oldRevision, 'old text', 0)).toBeUndefined();
+    expect(await f.desk.releaseCard(f.chat, 'om_history', revision)).toBe(true);
+  });
+
+  it('keeps the result on the same card when history lags, then reconciles without duplicates', async () => {
+    const f = fixture();
+    await f.desk.open(f.ctx, f.target);
+    const revision = f.arg('refresh').split(' ')[1]!;
+    const claim = (text: string) => f.desk.claim(f.chat, owner, 'om_history', revision, text, 0);
+    const turn = claim('request')!;
+    expect(claim('double')).toBeUndefined();
+    expect(await turn.ready()).toBe(true);
+    turn.progress('test-task', 'working');
+    await turn.finish(undefined, 'response from stream');
+    expect(f.card()).toContain('response from stream');
+    expect(f.card()).not.toContain('test-task');
+    expect(claim('stale')).toBeUndefined();
+    f.state.latest = {...page(local, 'response from stream'), turns:[{id:'durable', messages:[
+      {role:'user', text:'request'}, {role:'assistant', text:'response from stream'},
+    ]}]};
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(f.card().match(/response from stream/g)).toHaveLength(1);
+    expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
   it('drops a queued card edit if the conversation changes during the callback delay', async () => {
     const f = fixture();
     await f.desk.open(f.ctx, f.target);

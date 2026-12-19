@@ -938,3 +938,113 @@ it('opens history on the same DM card, then sends the next text to exactly that 
     expect(localRun).not.toHaveBeenCalled();
   } finally {await close();}
 });
+
+it('keeps form prompts, progress and results on one DM panel across existing and new remote and local sessions', async () => {
+  const {dm, owner, msg, handlers, sessions, taskStore, run, localRun, first, settle, close} = await privateRemoteContext();
+  const replies = new Map<string, {prompt: string; answer: string}>();
+  const reader = {
+    listSessions: async (cwd: string) => [
+      {cwd, status:'idle', name:'Open this session', preview:'', threadId:'existing', updatedAt:1},
+    ],
+    readHistory: async (cwd: string, threadId: string) => {
+      const result = replies.get(cwd + '/' + threadId);
+      const messages = result
+        ? [{role:'user', text:result.prompt}, {role:'assistant', text:result.answer}]
+        : [{role:'assistant', text:'previous exchange'}];
+      return {cwd, threadId, status:'idle', updatedAt:1, turns:[{id:result ? 'new' : 'old', messages}]};
+    },
+  };
+  // Both hosts use the same thread IDs. A project switch must isolate them.
+  routeAgent.mockImplementation(local => {
+    Object.assign(local, reader);
+    return {...reader, run};
+  });
+  let release = () => {};
+  const execute = ({cwd, sessionId = 'created', prompt}: AgentRunOptions) => {
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    return {
+      events:(async function* () {
+        yield {type:'system', sessionId, cwd};
+        yield {type:'thinking', delta:'working'};
+        const answer = 'reply to ' + prompt;
+        await gate;
+        replies.set(cwd + '/' + sessionId, {prompt, answer});
+        yield {type:'text', delta:answer};
+        yield {type:'done'};
+      })(),
+      stop:vi.fn(async () => release()), waitForExit:async () => true,
+    };
+  };
+  run.mockImplementation(execute);
+  localRun.mockImplementation(execute);
+  try {
+    await msg('项目');
+    const carrier = (await io.send.mock.results[0]!.value).messageId;
+    const panel = () => io.updateCard.mock.calls.at(-1)?.[1] ?? io.send.mock.calls[0]![1].card;
+    const elements = () => panel().body.elements.flatMap((el:any) =>
+      [el, ...(el.elements ?? []), ...(el.columns?.flatMap((col:any) => col.elements) ?? [])]);
+    const click = (action:object) => handlers.cardAction({
+      chatId:dm, messageId:carrier, operator:{openId:owner}, action,
+    });
+    const choose = async (name:string, id:string) => {
+      const box = elements().find((el:any) => el.name === 'panel_' + name);
+      const option = box.options.find((o:any) => o.value.endsWith(':' + id)).value;
+      await click({tag:'select_static', name:box.name, value:box.behaviors[0].value, option});
+    };
+    const press = (label:string) => click({tag:'button', value:elements()
+      .find((el:any) => el.tag === 'button' && el.text.content === label).behaviors[0].value});
+    const formButton = () => elements().find((el:any) => el.form_action_type === 'submit')?.name;
+    let event = 0;
+    const submit = (name:string, prompt:string, openId = owner, messageId = carrier) => handlers.cardAction({
+      chatId:dm, messageId, operator:{openId}, action:{tag:'button', name},
+      raw:{event_id:'click-' + ++event, action:{form_value:{codex_prompt:prompt}}},
+    });
+    let stale: string | undefined;
+    let count = 0;
+    for (const {host, cwd, executor} of [
+      {host:first.hostId!, cwd:first.cwd, executor:run},
+      {host:'local', cwd:PROJECT_ROOTS[0]!, executor:localRun},
+    ]) {
+      await choose('host', host);
+      await choose('project', routeToken(cwd));
+      for (const fresh of [false, true]) {
+        await press(fresh ? '新会话' : 'Open this session');
+        const name = formButton();
+        expect(name).toMatch(/^send_.+/);
+        expect(JSON.stringify(panel())).not.toContain('reply to ');
+        if (!fresh) expect(JSON.stringify(panel())).toContain('previous exchange');
+        expect(sessions.resumeFor(dm, cwd)).toBe(fresh ? undefined : 'existing');
+        if (stale) await submit(stale, 'from the previous session');
+        await submit(name, 'wrong owner', 'ou_other');
+        await submit(name, 'wrong card', owner, 'om_other');
+        const prompt = 'request ' + ++count;
+        await Promise.all([submit(name, prompt), submit(name, 'duplicate')]);
+        await vi.waitFor(() => {
+          expect(executor).toHaveBeenCalledTimes(fresh ? 2 : 1);
+          expect(JSON.stringify(panel())).toContain('task.stop');
+        }, {timeout:3500});
+        expect(executor.mock.calls.at(-1)?.[0]).toMatchObject({prompt, cwd, sessionId:fresh ? undefined : 'existing'});
+        expect(JSON.stringify(panel())).toContain(prompt);
+        expect(formButton()).toBeUndefined();
+        release();
+        await vi.waitFor(() => {
+          expect(taskStore.latestForScope(dm)?.status).toBe('succeeded');
+          expect(elements().filter((el:any) => el.text?.content === 'reply to ' + prompt)).toHaveLength(1);
+          expect(formButton()).toMatch(/^send_.+/);
+        }, {timeout:3500});
+        expect(sessions.resumeFor(dm, cwd)).toBe(fresh ? 'created' : 'existing');
+        stale = formButton();
+        expect(stale).not.toBe(name);
+        await press('换会话');
+        expect(JSON.stringify(panel())).not.toContain(prompt);
+      }
+    }
+    await submit(stale!, 'from a closed form');
+    await settle();
+    expect(taskStore.list()).toHaveLength(4);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(localRun).toHaveBeenCalledTimes(2);
+    expect(io.send).toHaveBeenCalledOnce();
+    expect(io.updateCard.mock.calls.every(([id]) => id === carrier)).toBe(true);
+  } finally { release(); await close(); }
+}, 20000);

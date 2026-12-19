@@ -46,7 +46,8 @@ const policy = {
 };
 type Request = { id?: number; method: string; params: Record<string, unknown> };
 type Scenario = 'normal' | 'writer' | 'offline' | 'disconnect' | 'account' | 'location' | 'unsafe' |
-  'foreign' | 'missing' | 'busy' | 'approval' | 'activeTurn' | 'workspace' | 'untrustedTools';
+  'historyIndex' | 'staleIndex' | 'changedAccount' | 'invalidCursor' |
+  'dialogue' | 'foreign' | 'missing' | 'busy' | 'approval' | 'activeTurn' | 'workspace' | 'untrustedTools';
 
 // Exercise the real framing, response dispatch and stream handling. The only
 // substituted part of the Codex client is the process returned by the endpoint.
@@ -95,25 +96,41 @@ class Wire extends EventEmitter {
     switch (method) {
       case 'initialize': return reply({ userAgent: 'fake-codex' });
       case 'account/read': return reply({
-        userId: this.scenario === 'account' ? 'someone-else' : 'u',
+        userId: this.scenario === 'account' ||
+          (this.scenario==='changedAccount' && this.requests.some(m=>m.method==='thread/list')) ? 'someone-else' : 'u',
         workspaceRouting: { chatgptAccountId: this.scenario === 'workspace' ? 'another' : 'a' },
         account: { type: 'chatgpt' },
       });
       case 'thread/turns/list': return reply({
-        data: this.scenario === 'activeTurn' ? [{ id: 'other-turn', status: 'inProgress' }] : [],
+        data: this.scenario === 'activeTurn' ? [{ id: 'other-turn', status: 'inProgress' }]
+          : this.scenario === 'dialogue' ? [{id:'turn',itemsView:'full',items:[
+            {type:'userMessage',content:[{type:'text',text:'hello'}]},
+            {type:'agentMessage',text:'answer'},
+          ]}] : [],
         nextCursor: null,
       });
       case 'model/list': return reply({ data: [], nextCursor: null });
       case 'mcpServerStatus/list': return reply({
         data: this.scenario === 'untrustedTools' ? [{ name: 'extra' }] : [], nextCursor: null,
       });
-      case 'thread/list': return reply({ data: [
-        old, { ...old, id: 'other', cwd: '/other' }, { ...old, id: 'archived', archived: true },
-        { ...old, id: 'helper', source: 'subAgent' }, { ...old, id: 'attached', attachedToThreadId: existing },
-      ], nextCursor: null });
+      case 'thread/list':
+        if (this.scenario==='staleIndex') mocks.live=false;
+        if (this.scenario==='invalidCursor') return reply({data:[],nextCursor:'repeated'});
+        if (this.scenario==='historyIndex' && params.cursor==='older') return reply({
+          data:[old,{...old,id:created,preview:'do not expose'}],nextCursor:null,
+        });
+        return reply({ data: [
+          old, { ...old, id: 'other', cwd: '/other' }, { ...old, id: 'archived', archived: true },
+          { ...old, id: 'helper', source: 'subAgent' }, { ...old, id: 'attached', attachedToThreadId: existing },
+          ...(this.scenario==='historyIndex' ? [
+            {...old,id:'child',parentThreadId:existing}, {...old,id:'transient',ephemeral:true},
+            {...old,id:'archived-path',path:'/data/archived_sessions/session.jsonl'},
+            {...old,id:'bad-env',environments:[{environmentId:'local',cwd:'/other'}]},
+          ]:[]),
+        ], nextCursor:this.scenario==='historyIndex' ? 'older' : null });
       case 'thread/read': return reply({ thread: {
         ...old,
-        historyMode: this.scenario === 'activeTurn' ? 'paginated' : undefined,
+        historyMode: ['dialogue','activeTurn'].includes(this.scenario) ? 'paginated' : undefined,
         cwd: this.scenario === 'location' ? '/other' : root,
         status: { type: this.scenario === 'busy' ? 'active' : 'notLoaded' },
         turns: params.includeTurns ? [{ items: [{ type: 'agentMessage', text: 'prior answer' }] }] : [],
@@ -223,6 +240,98 @@ describe('private remote project routing', () => {
     }
     await expect(agent.readSession!('other')).rejects.toThrow();
     expect(calls('thread/read').some(p => p.threadId === 'other')).toBe(false);
+  });
+
+  it('lists the remote history index page by page without reading rollouts or granting execution', async()=>{
+    const {agent,local,spawn,requests,calls}=setup('historyIndex');
+    expect(agentForRoute(local,PROJECT_ROOTS[0]!).listHistorySessions).toBeUndefined();
+    await expect(agent.listHistorySessions!(second!.cwd)).rejects.toThrow();
+    expect(spawn).not.toHaveBeenCalled();
+    const sessions=await agent.listHistorySessions!(route);
+    expect(sessions.map(s=>[s.threadId,s.cwd,s.preview])).toEqual([[existing,route,''],[created,route,'']]);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(calls('thread/list')).toHaveLength(2);
+    expect(calls('thread/list')[1]?.cursor).toBe('older');
+    for(const params of calls('thread/list')) {
+      expect(params).toMatchObject({cwd:root,archived:false,currentAccountOnly:true,useStateDbOnly:true,
+        sourceKinds:['cli','vscode','appServer']});
+    }
+    for(const [index,request] of requests.entries()) {
+      expect(['initialize','initialized','mcpServerStatus/list','account/read','thread/list']).toContain(request.method);
+      if(request.method==='thread/list') {
+        expect(requests[index-1]?.method).toBe('account/read');
+        expect(requests[index+1]?.method).toBe('account/read');
+      }
+    }
+    // Explicit execution discovery must retain its independent sandbox check.
+    await agent.listSessions!(route);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(calls('thread/start')).toEqual([expect.objectContaining({ephemeral:true})]);
+  });
+
+  it.each(['account','workspace','staleIndex','changedAccount','untrustedTools','invalidCursor'] as const)(
+    'fails closed for %s when listing remote history',async scenario=>{
+      const {agent,calls}=setup(scenario);
+      await expect(agent.listHistorySessions!(route)).rejects.toThrow();
+      for(const method of ['thread/read','thread/start','thread/resume','thread/turns/list','turn/start'])
+        expect(calls(method)).toHaveLength(0);
+      if(scenario==='changedAccount'||scenario==='staleIndex') expect(calls('thread/list')).toHaveLength(1);
+      if(scenario==='account'||scenario==='workspace'||scenario==='untrustedTools') expect(calls('thread/list')).toHaveLength(0);
+    });
+
+  it('reuses an isolated, account-checked reader until closed, never opening or resuming a writer',async()=>{
+    const {agent,localRun,spawn,calls}=setup('dialogue');
+    try {
+      await expect(agent.readHistory!(second!.cwd, existing)).rejects.toThrow();
+      await expect(agent.readHistory!(route,existing,undefined,true)).rejects.toThrow();
+      expect(spawn).not.toHaveBeenCalled();
+      const page=await agent.readHistory!(route,existing);
+      expect(page).toMatchObject({cwd:route,threadId:existing,turns:[
+        {id:'turn',messages:[{role:'user',text:'hello'},{role:'assistant',text:'answer'}]},
+      ]});
+      const checked=calls('account/read').length;
+      await agent.readHistory!(route,existing);
+      expect(calls('account/read').length).toBeGreaterThan(checked);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      await agent.closeHistory!();
+      await agent.readHistory!(route,existing);
+      expect(spawn).toHaveBeenCalledTimes(2);
+      await expect(agent.readHistory!(route,'other')).rejects.toThrow();
+      await agent.readHistory!(route,existing);
+      expect(spawn).toHaveBeenCalledTimes(3);
+      expect(calls('thread/turns/list')).toHaveLength(4);
+      for(const args of calls('thread/list'))
+        expect(args).toMatchObject({cwd:root,includedThreadIds:expect.any(Array),currentAccountOnly:true,archived:false});
+      for(const method of ['thread/start','thread/resume','turn/start']) expect(calls(method)).toHaveLength(0);
+      expect(localRun).not.toHaveBeenCalled();
+    } finally {await agent.closeHistory!();}
+  });
+
+  it('expires the history transport on idle and does not reuse a stale host',async()=>{
+    const {agent,spawn}=setup('dialogue');
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+    try {
+      await agent.readHistory!(route,existing);
+      await vi.advanceTimersByTimeAsync(25_001);
+      await agent.readHistory!(route,existing);
+      expect(spawn).toHaveBeenCalledTimes(2);
+      mocks.live=false;
+      await expect(agent.readHistory!(route,existing)).rejects.toThrow();
+      mocks.live=true;
+      await agent.readHistory!(route,existing);
+      expect(spawn).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+      await agent.closeHistory!();
+    }
+  });
+
+  it.each(['account','workspace','location','untrustedTools'] as const)('rejects %s before reading remote turns',async scenario=>{
+    const {agent,calls}=setup(scenario);
+    await expect(agent.readHistory!(route,existing)).rejects.toThrow();
+    expect(calls('thread/turns/list')).toHaveLength(0);
+    expect(calls('thread/read').some(args=>args.includeTurns)).toBe(false);
+    expect(calls('thread/resume')).toHaveLength(0);
   });
 
   it.each([existing, undefined])('uses the project sandbox on open and turn for session %s', async sessionId => {

@@ -1,3 +1,5 @@
+import type { HistoryPage, HistoryTurn } from '../../project/types';
+import { dialogue, HISTORY_PAGE_SIZE, inProgress, legacyDialogue } from './history';
 import { RemoteAccessError, type RemoteEndpoint } from './remote-endpoint';
 import { requireTestRoot, serverOptionsFor, PROJECT_ROOTS } from '../../private-test';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -32,9 +34,12 @@ type LocalThread = {
   archived?: boolean;
   environments?: Array<{environmentId: string; cwd: string; runtimeWorkspaceRoots?: string[]}> | null;
   attachedToThreadId?: string | null;
+  parentThreadId?: string | null;
+  ephemeral?: boolean;
   historyMode?: string;
   turns?: unknown[];
   turnCount?: number;
+  updatedAt?: number;
 };
 type ThreadResult = {
   thread: LocalThread;
@@ -71,6 +76,10 @@ function permittedThread(thread: LocalThread, roots: string[], archived = false)
     (!thread.environments?.length || thread.environments.every((env) =>
       env.environmentId === 'local' && env.cwd === thread.cwd &&
       (!env.runtimeWorkspaceRoots || env.runtimeWorkspaceRoots.every((dir) => dir === thread.cwd))));
+}
+
+function directHistory(thread: LocalThread): boolean {
+  return thread.attachedToThreadId == null && thread.parentThreadId == null && !thread.ephemeral;
 }
 
 function privatePolicy(cwd: string) {
@@ -165,6 +174,77 @@ export class CodexAppServerClient {
     if (this.remote || !this.privateTest || !threadId) throw new Error('缺少可用的归档会话。');
     const thread = await this.existing(threadId, checkedCwd(cwd), true);
     return this.readLocal(thread, true);
+  }
+
+  // Isolated index for browsing. The ordinary request('thread/list') also
+  // verifies a writable sandbox, which must never run for a history lookup.
+  async listRemoteHistoryPage(cwd: string, cursor?: string): Promise<ListResult> {
+    if (!this.privateTest || !this.remote) throw new RemoteAccessError('仅可浏览已授权服务器上的会话。');
+    const root = this.root(cwd);
+    this.remote.verify();
+    await this.ensureStarted();
+    await this.checkAccount();
+    const page = await this.listLocal({cwd:root, cursor});
+    await this.checkAccount();
+    this.remote.verify();
+    return {data:page.data.filter(directHistory), nextCursor:page.nextCursor};
+  }
+
+  // Dedicated read-only route. In particular, a missing rollout cannot trigger
+  // thread/resume, and turn/item RPCs are never exposed to card callbacks.
+  async readHistory(cwd: string, threadId: string, cursor?: string, archived = false): Promise<HistoryPage> {
+    if (!this.privateTest || !threadId || (archived && this.remote))
+      throw new Error('该会话不支持历史浏览。');
+    const root = this.root(cwd);
+    this.remote?.verify();
+    await this.ensureStarted();
+    await this.checkAccount();
+    const thread = await this.existing(threadId, root, archived);
+    if (!directHistory(thread)) throw new Error('不能读取其他会话的附属记录。');
+    const turns: HistoryTurn[] = [];
+    let nextCursor: string | undefined;
+    let active = thread.status?.type === 'active';
+    if (thread.historyMode === 'paginated') {
+      const seen = new Set<string>();
+      nextCursor = cursor;
+      do {
+        if (nextCursor !== undefined) {
+          if (!nextCursor || seen.has(nextCursor)) throw new Error('历史分页位置无效。');
+          seen.add(nextCursor);
+        }
+        // Summary leaves out intermediate visible assistant messages.
+        const limit = HISTORY_PAGE_SIZE - turns.length;
+        const page: {data: unknown[]; nextCursor?: string | null} = await this.rpc('thread/turns/list', {
+          threadId, cursor:nextCursor, deferImages:true, sortDirection:'desc', limit, itemsView:'full',
+        });
+        if (!Array.isArray(page.data) || page.data.length > limit ||
+            (page.nextCursor != null && (typeof page.nextCursor !== 'string' || !page.nextCursor ||
+              seen.has(page.nextCursor) || !page.data.length))) throw new Error('历史分页数据不完整。');
+        if (nextCursor === undefined) active ||= inProgress(page.data[0]);
+        for (const item of page.data) {
+          const turn = dialogue(item);
+          if (turn.messages.length) turns.unshift(turn);
+        }
+        nextCursor = page.nextCursor ?? undefined;
+      } while (turns.length < HISTORY_PAGE_SIZE && nextCursor);
+    } else {
+      const {thread: loaded} = await this.readLocal(thread, archived);
+      if (!Array.isArray(loaded.turns) || !directHistory(loaded)) throw new Error('无法读取历史轮次。');
+      const page = legacyDialogue(loaded.turns, cursor);
+      active ||= inProgress(loaded.turns.at(-1));
+      turns.push(...page.turns);
+      nextCursor = page.nextCursor;
+    }
+    // Recheck the owning account and directory after a potentially slow page.
+    await this.checkAccount();
+    const current = await this.listLocal({cwd:root,limit:1},threadId,archived);
+    if (!current.data[0] || !directHistory(current.data[0]))
+      throw new Error('会话授权或目录已变化，已停止读取。');
+    return {
+      cwd:root, threadId, turns, ...(nextCursor ? {nextCursor} : {}),
+      status:archived ? 'archived' : active ? 'active' : 'idle',
+      updatedAt: typeof thread.updatedAt === 'number' ? thread.updatedAt * 1000 : 0,
+    };
   }
 
   private async listLocal(params: Params, onlyId?: string, archived = false): Promise<ListResult> {

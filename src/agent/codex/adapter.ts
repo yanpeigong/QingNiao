@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { AgentAdapter, AgentAdditionalContext, AgentEvent, AgentRun, AgentRunOptions, AgentUiResponse } from '../types';
 import { log } from '../../core/logger';
 import { CodexAppServerClient, type JsonRpcNotification, type JsonRpcServerRequest } from './app-server';
-import type { SessionActivity, SessionDetail, SessionPage, SessionSummary } from '../../project/types';
+import type { HistoryPage, SessionActivity, SessionDetail, SessionPage, SessionSummary } from '../../project/types';
 
 interface QueueValue<T> { value?: T; done?: boolean }
 
@@ -176,6 +176,31 @@ export class CodexAdapter implements AgentAdapter {
   async readArchivedSession(cwd: string, threadId: string): Promise<SessionDetail> {
     const {thread} = await this.client.readArchived(cwd, threadId);
     return {...this.sessionDetail(thread), status: 'archived'};
+  }
+
+  async listRemoteHistorySessions(cwd: string): Promise<SessionSummary[]> {
+    const sessions = new Map<string, SessionSummary>();
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await this.client.listRemoteHistoryPage(cwd, cursor);
+      for (const thread of page.data) {
+        const session = mapThread(thread, cwd);
+        if (session && !sessions.has(session.threadId)) {
+          sessions.set(session.threadId, {...session, preview:''});
+        }
+      }
+      cursor = page.nextCursor ?? undefined;
+      if (cursor !== undefined) {
+        if (typeof cursor !== 'string' || !cursor || seen.has(cursor)) throw new Error('远程会话目录分页无效。');
+        seen.add(cursor);
+      }
+    } while (cursor);
+    return [...sessions.values()];
+  }
+
+  readHistory(cwd: string, threadId: string, cursor?: string, archived = false): Promise<HistoryPage> {
+    return this.client.readHistory(cwd, threadId, cursor, archived);
   }
 
   async readSession(threadId: string): Promise<SessionDetail> {

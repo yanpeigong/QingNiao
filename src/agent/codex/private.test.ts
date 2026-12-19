@@ -220,3 +220,127 @@ describe('read-only project archives',()=>{
     expect(send).not.toHaveBeenCalledWith('thread/read',expect.objectContaining({includeTurns:true}));
   });
 });
+
+describe('read-only visible conversation history', () => {
+  const turn = (n: number) => ({
+    id: 'turn-' + n, itemsView: 'full', status: 'completed',
+    items: [
+      {type:'userMessage',content:[{type:'text',text:'question '+n}]},
+      {type:'agentMessage',text:'answer '+n},
+    ],
+  });
+  it('pages through full items, includes visible commentary and preserves long Unicode and fenced code', async () => {
+    const answer = '💡'.repeat(4000) + '\n\n~~~ts\nconst x = "<tag>";\n~~~\n';
+    const newest = {...turn(10),status:'inProgress',items:[
+      {type:'userMessage',content:[
+        {type:'text',text:'<environment_context>\nprivate\n</environment_context>\n\nquestion'},
+        {type:'image',url:'data:image/png;base64,private'}, {type:'localImage',path:'/private'},
+      ]},
+      {type:'systemMessage', text:'private'}, {type:'developerMessage',text:'private'},
+      {type:'hookPrompt',fragments:['private']}, {type:'commandExecution',command:'private',aggregatedOutput:'private'},
+      {type:'agentMessage',text:'working',phase:'commentary'}, {type:'reasoning',text:'private'},
+      {type:'agentMessage',phase:'analysis',text:'private'},
+      {type:'agentMessage',text:'private',moderation:{display:{mode:'hide'}}},
+      {type:'agentMessage',text:'private',moderation:{display:{mode:'block'}}},
+      {type:'agentMessage',text:answer,phase:'final_answer'},
+    ]};
+    const {adapter,send} = fixture(async(method,p)=>{
+      if (method==='thread/read') return {thread:{...legacy,updatedAt:71,historyMode:'paginated'}};
+      if (method==='thread/turns/list') return p.cursor ? {data:[turn(0)], nextCursor:null} :
+        {data:[newest,...Array.from({length:9},(_,i)=>turn(9-i))], nextCursor:'opaque-next'};
+      return goodServer(method,p);
+    });
+    const first = await adapter.readHistory(root,'existing');
+    expect(first).toMatchObject({cwd:root,threadId:'existing',status:'active',updatedAt:71000,nextCursor:'opaque-next'});
+    expect(first.turns.map(t=>t.id)).toEqual(Array.from({length:10},(_,i)=>'turn-'+(i+1)));
+    expect(first.turns.at(-1)?.messages).toEqual([
+      {role:'user',text:'question\n[图片]\n[图片]'},
+      {role:'assistant',text:'working'},
+      {role:'assistant',text:answer},
+    ]);
+    expect(JSON.stringify(first)).not.toContain('private');
+    const older = await adapter.readHistory(root,'existing',first.nextCursor);
+    expect(older.turns.map(t=>t.id)).toEqual(['turn-0']);
+    expect(older.nextCursor).toBeUndefined();
+    expect(send).toHaveBeenCalledWith('thread/turns/list',{
+      threadId:'existing',limit:10,deferImages:true,sortDirection:'desc',itemsView:'full',cursor:'opaque-next',
+    });
+    for(const [method,p] of send.mock.calls) {
+      expect(['thread/list','thread/read','thread/turns/list']).toContain(method);
+      if (method==='thread/list') expect(p).toMatchObject({cwd:root,currentAccountOnly:true,includedThreadIds:['existing']});
+      if (method==='thread/read') expect(p.includeTurns).toBe(false);
+    }
+  });
+
+  it('fills pages across internal turns, skipping metadata and bridge-generated quote and attachment suffixes', async () => {
+    const user = (text:string) => ({type:'userMessage',content:[{type:'text',text}]});
+    const items=[
+      user('# AGENTS.md instructions for /private\n\n<INSTRUCTIONS>\nsecret\n</INSTRUCTIONS>'),
+      user('keep\n\n附件（本地路径）：\n- /private/file — 文件\n\n<quoted_message id="om_123" type="interactive">\nprivate\n</quoted_message>'),
+      user('~~~\n<environment_context>example</environment_context>\n~~~'),
+      {type:'agentMessage',text:'answer'},
+    ];
+    const {adapter,send} = fixture(async(method,p)=>{
+      if (method==='thread/read') return {thread:{...legacy,historyMode:'paginated'}};
+      if (method==='thread/turns/list') return p.cursor ? {data:[turn(1)]} :
+        {data:[{id:'t2',items},{id:'no-visible',items:[{type:'reasoning',text:'private'}]}],nextCursor:'next'};
+      return goodServer(method,p);
+    });
+    const page = await adapter.readHistory(root,'existing');
+    expect(page.turns.map(t=>t.id)).toEqual(['turn-1','t2']);
+    expect(page.turns[1]?.messages.map(m=>m.text)).toEqual(['keep','~~~\n<environment_context>example</environment_context>\n~~~','answer']);
+    expect(send).toHaveBeenCalledWith('thread/turns/list',expect.objectContaining({cursor:'next',limit:9}));
+  });
+
+  it('anchors older legacy pages when the newest tail changes and rejects obsolete anchors', async () => {
+    const turns = Array.from({length:25},(_,i)=>turn(i));
+    const {adapter}=fixture(async(method,p)=>method==='thread/read'
+      ? {thread:{...legacy,turns:p.includeTurns?turns:[]}} : goodServer(method,p));
+    const latest=await adapter.readHistory(root,'existing');
+    expect(latest.turns[0]?.id).toBe('turn-15');
+    turns.push(turn(25));
+    const middle=await adapter.readHistory(root,'existing',latest.nextCursor);
+    expect(middle.turns[0]?.id).toBe('turn-5');
+    const oldest=await adapter.readHistory(root,'existing',middle.nextCursor);
+    expect(oldest.turns.map(t=>t.id)).toEqual(['turn-0','turn-1','turn-2','turn-3','turn-4']);
+    expect(oldest.nextCursor).toBeUndefined();
+    turns.splice(2,1);
+    await expect(adapter.readHistory(root,'existing',middle.nextCursor)).rejects.toThrow();
+  });
+
+  it('requires the same pinned directory and archive selection before and after every page', async()=>{
+    let revoked=false;
+    const {adapter,send}=fixture(async(method,p)=>{
+      if(method==='thread/list'&&p.archived) return {data:revoked ? [] : [archived]};
+      if(method==='thread/read') return {thread:{...archived,historyMode:'paginated'}};
+      if(method==='thread/turns/list') {revoked=p.cursor==='old';return {data:Array.from({length:10},(_,i)=>turn(20-i)),nextCursor:p.cursor?null:'old'};}
+      return goodServer(method,p);
+    });
+    await expect(adapter.readHistory('/private','archived',undefined,true)).rejects.toThrow();
+    await expect(adapter.readHistory('/beta','archived',undefined,true)).rejects.toThrow();
+    await expect(adapter.readHistory(root,'archived')).rejects.toThrow();
+    expect(send).not.toHaveBeenCalledWith('thread/read',expect.anything());
+    const page=await adapter.readHistory(root,'archived',undefined,true);
+    expect(page.status).toBe('archived');
+    await expect(adapter.readHistory(root,'archived',page.nextCursor,true)).rejects.toThrow();
+    expect(send).not.toHaveBeenCalledWith('thread/resume',expect.anything());
+  });
+
+  it('does not silently present incomplete turns, repeat cursors, or resume inaccessible sessions', async()=>{
+    const {adapter,send}=fixture(async(method,p)=>{
+      if(method==='thread/read') return {thread:{...legacy,historyMode:'paginated'}};
+      if(method==='thread/turns/list') return p.cursor
+        ? {data:[{id:'missing',items:[{type:'agentMessage',text:'preview'}],itemsView:'summary'}]}
+        : {data:[{id:'hidden',items:[]}],nextCursor:'next'};
+      return goodServer(method,p);
+    });
+    await expect(adapter.readHistory(root,'existing')).rejects.toThrow('完整');
+    send.mockImplementation(async(method,p)=>{
+      if(method==='thread/read') return {thread:{...legacy,historyMode:'paginated'}};
+      if(method==='thread/turns/list') return {data:[{id:'hidden',items:[]}],nextCursor:'next'};
+      return goodServer(method,p);
+    });
+    await expect(adapter.readHistory(root,'existing')).rejects.toThrow('分页');
+    expect(send).not.toHaveBeenCalledWith('thread/resume',expect.anything());
+  });
+});

@@ -169,6 +169,12 @@ export interface AgentAdapter {
   listRecentSessions?(): Promise<import('../project/types').SessionSummary[]>;
   listSessionPage?(cwd: string, cursor?: string, searchTerm?: string): Promise<import('../project/types').SessionPage>;
   listProjectRoots?(): Promise<string[]>;
+  /** Pinned remote project index. Never probes or authorizes task execution. */
+  listHistorySessions?(cwd: string): Promise<import('../project/types').SessionSummary[]>;
+  /** Read-only, newest page first. Never acquires a writer or starts a turn. */
+  readHistory?(cwd: string, threadId: string, cursor?: string, archived?: boolean): Promise<import('../project/types').HistoryPage>;
+  /** Release an optional read-only transport, separately from executing tasks. */
+  closeHistory?(): Promise<void>;
   readSession?(threadId: string): Promise<import('../project/types').SessionDetail>;
   createSession?(cwd: string): Promise<import('../project/types').SessionSummary>;
   renameSession?(threadId: string, title: string): Promise<void>;

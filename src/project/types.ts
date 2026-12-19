@@ -35,6 +35,22 @@ export interface SessionActivity {
   text: string;
 }
 
+/** Complete visible dialogue, in chronological order, without tool internals. */
+export interface HistoryTurn {
+  id: string;
+  messages: Array<{ role: 'user' | 'assistant'; text: string }>;
+}
+
+export interface HistoryPage {
+  cwd: string;
+  threadId: string;
+  turns: HistoryTurn[];
+  /** Opaque continuation towards older turns. Keep it on the bridge. */
+  nextCursor?: string;
+  status: SessionSummary['status'];
+  updatedAt: number;
+}
+
 export interface SessionDetail extends SessionSummary {
   turnCount: number;
   recentActivity: SessionActivity[];

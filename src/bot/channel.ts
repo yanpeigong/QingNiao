@@ -1,3 +1,4 @@
+import { historyFor } from '../session/history';
 import { stopLiveView } from '../project/live-view';
 import { keyForRoute, refreshRemoteProjects, remoteInfo } from '../project/routes';
 import { agentForRoute } from '../agent/codex/for-route';
@@ -84,7 +85,7 @@ function navigationKey(key: string): boolean {
   const payload = /^card:[^:]+:[^:]+:[^|]*\|[^|]*\|[^|]*\|(.*)$/.exec(key)?.[1];
   if (!payload) return /^card:[^:]+:[^:]+:select_static\|panel_(host|project)\|/.test(key);
   const cmd = /"cmd":"([a-z.]+)"/.exec(payload)?.[1] ?? '';
-  return /^(panel\.(host|project|home|back|refresh|work|preview)|projects(\.(host|page|refresh))?|project\.(sessions|status|open|use|work)|sessions(\.(search|page|refresh))?|session\.(detail|open)|archived(\.(page|detail))?|tasks|task\.detail|help|status|welcome|new|sync|remote\.page)$/.test(cmd)
+  return /^(history\.(nav|current)|panel\.(host|project|home|back|refresh|work|preview)|projects(\.(host|page|refresh))?|project\.(sessions|status|open|use|work)|sessions(\.(search|page|refresh))?|session\.(detail|open)|archived(\.(page|detail))?|tasks|task\.detail|help|status|welcome|new|sync|remote\.page)$/.test(cmd)
     || (cmd === 'session' && /"arg":"new"/.test(payload))
     || (cmd === 'remote.action' && /"arg":"[^ "]+ (sessions(\.(page|refresh|search))?|session\.(detail|open)|new|sync|status|tasks)( |")/.test(payload))
     || /^card:[^:]+:[^:]+:select_static\|panel_(host|project)\|/.test(key);
@@ -105,6 +106,7 @@ interface QueuedRoute {
   session?: string;
   grant?: symbol;
   groupTopic?: string;
+  dmQuote?: QuotedContext;
 }
 const queuedRoute = new WeakMap<NormalizedMessage, QueuedRoute>();
 
@@ -186,16 +188,12 @@ function buildQuietLogger(): {
 }
 
 function stringifyArgs(args: unknown[]): string {
-  return args
-    .map((a) => {
-      if (typeof a === 'string') return a;
-      try {
-        return JSON.stringify(a);
-      } catch {
-        return String(a);
-      }
-    })
-    .join(' ');
+  // SDK exceptions may include a full request body and its headers.
+  return args.map(a=>{
+    if (typeof a==='string' && /^[a-zA-Z :_./-]{1,96}$/.test(a)) return a;
+    const code=(a as {code?:unknown}|null)?.code;
+    return typeof code==='number' ? 'code='+String(code) : '[private]';
+  }).join(' ');
 }
 
 export interface BridgeChannel {
@@ -395,7 +393,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       // checks or the remote project lookup take several seconds.
       let timeout: NodeJS.Timeout | undefined;
       await Promise.race([work, new Promise<void>(resolve => {
-        timeout = setTimeout(resolve, raw && guard.direct(evt.chatId) ? 50 : 1200);
+        timeout = setTimeout(resolve, raw && (guard.direct(evt.chatId) || (evt.action.value as {cmd?:string})?.cmd==='history.nav') ? 50 : 1200);
       })]).finally(() => clearTimeout(timeout));
     },
     reconnecting: () => {
@@ -464,6 +462,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       // A reconnect may reuse the WorkspaceStore in this process.
       workspaces.clearRemoteGrants();
       keepalive.stop();
+      historyFor(channel).close();
       sessionSync.stopAll();
       stopLiveView(channel);
       pending.cancelAll();
@@ -739,7 +738,18 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
   ));
   if (!localStillSelected()) return;
   if (steering && !sameSteeringTask()) return rejectMessage('原任务已结束或已切换，未提交调整。');
+  // Quoting a preview or stale DM card must not send its reply to the
+  // currently selected thread. Check before both live steering and queuing.
+  let dmQuote: QuotedContext | undefined;
+  if (msg.chatType === 'p2p' && msg.replyToMessageId) {
+    dmQuote = await fetchQuotedContext(channel, msg.replyToMessageId, msg.chatId);
+    if (!localStillSelected()) return;
+    if (!dmQuote) {
+      return rejectMessage('未提交任务。历史卡片或无法核实的引用不能指定会话。请先点「继续此会话」，再直接发送需求。');
+    }
+  }
   if (await submitToActiveRun({
+    dmQuote,
     stillSelected: () => localStillSelected() && (!steering || sameSteeringTask()),
     channel,
     activeRuns,
@@ -759,12 +769,14 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     cwd: requireTestRoot(executionProject.cwd), projectKey: executionProject.projectKey,
     session: project ? topicBinding?.codexThreadId : sessions.resumeFor(scope, executionProject.cwd),
     groupTopic: project ? msg.threadId : undefined,
+    dmQuote,
   });
   const size = pending.push(scope, msg);
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
 }
 
 async function submitToActiveRun(deps: {
+  dmQuote?: QuotedContext;
   stillSelected: () => boolean;
   channel: LarkChannel;
   activeRuns: ActiveRuns;
@@ -781,7 +793,7 @@ async function submitToActiveRun(deps: {
   const imagePaths = attachments.filter((attachment) => attachment.kind === 'image').map((attachment) => attachment.path);
   const quotes: QuotedContext[] = [];
   if (msg.replyToMessageId) {
-    const quote = await fetchQuotedContext(channel, msg.replyToMessageId);
+    const quote = deps.dmQuote ?? await fetchQuotedContext(channel, msg.replyToMessageId);
     if (quote) quotes.push(quote);
   }
   const prompt = buildPrompt(
@@ -903,20 +915,19 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     .filter((attachment) => attachment.kind === 'image')
     .map((attachment) => attachment.path);
 
-  // Collect any reply-quote targets in the batch. Dedup so the same target
-  // quoted by multiple messages in one batch only fetches once. Filter out
-  // ids that are themselves in the batch — those are already in the prompt.
+  // Use the DM quote checked at intake, even if the card was edited in
+  // the meantime. Deduplicate targets and skip messages already in the batch.
   const batchIds = new Set(batch.map((m) => m.messageId));
-  const quoteTargets = remote ? [] : [
-    ...new Set(
-      batch
-        .map((m) => m.replyToMessageId)
-        .filter((id): id is string => Boolean(id) && !batchIds.has(id!)),
-    ),
-  ];
+  const quoteTargets = new Map<string, QuotedContext | undefined>();
+  if (!remote) {
+    for (const msg of batch) {
+      const id = msg.replyToMessageId;
+      if (id && !batchIds.has(id)) quoteTargets.set(id, queuedRoute.get(msg)?.dmQuote);
+    }
+  }
   const quotes: QuotedContext[] = [];
-  for (const targetId of quoteTargets) {
-    const q = await fetchQuotedContext(channel, targetId);
+  for (const [targetId, dmQuote] of quoteTargets) {
+    const q = dmQuote ?? await fetchQuotedContext(channel, targetId);
     if (deps.shutdown.aborted) return;
     if (q) {
       quotes.push(q);
@@ -1280,6 +1291,19 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   } finally {
     for (const {messageId} of uiCards.values()) setUiTarget(channel,messageId);
     activeRuns.unregister(scope, run);
+    // A new Feishu topic has no session to follow until its first turn. Start
+    // following only once, after persistence, without delaying task cleanup.
+    if (!resumeFrom && expectedSession && !deps.shutdown.aborted &&
+        taskStore.get(task.taskId)?.status==='succeeded' && agent.readHistory) {
+      try {
+        const reader=remote ? agentForRoute(agent,cwd) : agent;
+        const target={project,session:expectedSession,title:'新会话',topic:topicBinding};
+        void historyFor(channel).open({
+          channel,msg:firstMsg,scope,chatMode:mode,sessions,workspaces,activeRuns,
+          agent:reader,controls,projectBindings,projectCatalog,taskStore,
+        },target).catch(()=>log.warn('history','start-failed'));
+      } catch { log.warn('history','unavailable'); }
+    }
     if (reactionId) {
       await removeReaction(channel, lastMsg.messageId, reactionId!);
     }

@@ -1,18 +1,19 @@
 {
-  "name": "feishu-omp-bridge",
+  "name": "qingniao",
   "version": "0.1.0",
   "private": true,
-  "description": "Continue local Codex sessions from Feishu or Lark without exposing a public webhook",
+  "description": "QingNiao · 青鸟 — A personal Feishu messenger for Codex on your Mac and SSH hosts.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/lengjingxu/feishu-codex-bridge.git"
+    "url": "git+https://github.com/yanpeigong/QingNiao.git"
   },
-  "homepage": "https://github.com/lengjingxu/feishu-codex-bridge#readme",
+  "homepage": "https://github.com/yanpeigong/QingNiao#readme",
   "bugs": {
-    "url": "https://github.com/lengjingxu/feishu-codex-bridge/issues"
+    "url": "https://github.com/yanpeigong/QingNiao/issues"
   },
   "type": "module",
   "bin": {
+    "qingniao": "./bin/qingniao.mjs",
     "feishu-codex-bridge": "./bin/feishu-omp-bridge.mjs",
     "feishu-omp-bridge": "./bin/feishu-omp-bridge.mjs"
   },
@@ -25,6 +26,7 @@
   "files": [
     "dist",
     "bin",
+    "docs/assets/qingniao.png",
     "README.md",
     "README.en.md",
     "AGENT_INSTALL.md",
@@ -75,15 +77,14 @@
   },
   "packageManager": "pnpm@10.26.1",
   "keywords": [
+    "qingniao",
     "feishu",
     "lark",
-    "omp",
-    "oh-my-pi",
     "codex",
+    "ssh",
+    "macos",
     "app-server",
-    "cli",
-    "channel",
-    "bridge"
+    "cli"
   ],
   "license": "MIT"
 }

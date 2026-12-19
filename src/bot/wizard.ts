@@ -37,8 +37,8 @@ export const BRIDGE_APP_ADDONS: AppAddons = {
 };
 
 export const BRIDGE_APP_PRESET: NonNullable<Parameters<typeof registerApp>[0]['appPreset']> = {
-  name: 'Codex Bridge 私人版',
-  desc: '扫码本人专用的本地 Codex 项目和会话管理。',
+  name: 'QingNiao 青鸟',
+  desc: '在飞书里继续 Mac 和远程服务器上的 Codex 会话，仅扫码本人可用。',
 };
 
 export interface RegistrationWizardOptions {
@@ -54,7 +54,7 @@ export async function runRegistrationWizard(
   const updating = Boolean(opts.appId);
   console.log(
     updating
-      ? '\n正在为当前飞书应用补齐 Codex Bridge 所需权限。\n'
+      ? '\n正在为当前飞书应用补齐青鸟所需权限。\n'
       : '\n未检测到飞书应用配置，进入扫码一键创建向导。\n',
   );
 

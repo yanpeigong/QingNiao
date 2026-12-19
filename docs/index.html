@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="oklch(96% 0.02 95)">
-  <meta name="description" content="把本机 Codex 接入飞书。一个项目一个群，一个会话一个话题，支持流式进度、审批和远程继续。">
-  <meta property="og:title" content="Feishu Codex Bridge">
-  <meta property="og:description" content="离开电脑，也能继续本机 Codex。开源、本地优先、无需公网 Webhook。">
+  <meta name="description" content="青鸟把飞书私聊与 Mac 或服务器上的 Codex 会话连接起来。选项目，读历史，在同一张卡片里继续聊。">
+  <meta property="og:title" content="QingNiao · 青鸟">
+  <meta property="og:description" content="离开书桌，也能在飞书里继续 Mac 和服务器上的 Codex 会话。">
   <meta property="og:type" content="website">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%2307392b'/%3E%3Cpath d='M17 19h31v8H26v7h18v8H26v10h-9z' fill='%23d7f94a'/%3E%3C/svg%3E">
-  <title>Feishu Codex Bridge · 在飞书里继续本机 Codex</title>
+  <link rel="icon" type="image/png" href="assets/qingniao.png">
+  <title>QingNiao · 青鸟 · 在飞书里继续 Codex 会话</title>
   <style>
     :root {
       --paper: oklch(96% 0.02 95);
@@ -71,15 +71,10 @@
       letter-spacing: -.025em;
     }
     .brand-mark {
-      width: 34px;
-      height: 34px;
-      display: grid;
-      place-items: center;
-      border-radius: 11px 4px 11px 4px;
-      color: var(--lime);
-      background: var(--green-deep);
-      font-size: 14px;
-      transform: rotate(-4deg);
+      width: 44px;
+      height: 44px;
+      display: block;
+      object-fit: contain;
     }
     .nav-links { display: flex; align-items: center; gap: 24px; }
     .nav-link { color: var(--muted); text-decoration: none; font-size: 14px; font-weight: 650; }
@@ -792,6 +787,7 @@
     .footer-row a { color: var(--ink); font-weight: 740; }
 
     @media (max-width: 900px) {
+      .nav-links { gap: 14px; }
       .hero { grid-template-columns: 1fr; padding-top: 78px; }
       .bridge-visual { min-height: 490px; }
       .chat-window { margin: 0 auto; }
@@ -864,12 +860,12 @@
 <body>
   <div class="shell">
     <nav aria-label="主导航">
-      <a class="brand" href="#top"><span class="brand-mark">FC</span> Feishu Codex Bridge</a>
+      <a class="brand" href="#top"><img class="brand-mark" src="assets/qingniao.png" alt="" width="44" height="44"> QingNiao · 青鸟</a>
       <div class="nav-links">
-        <a class="nav-link" href="#use">产品演示</a>
+        <a class="nav-link" href="#use">项目群演示</a>
         <a class="nav-link" href="#capabilities">核心能力</a>
-        <a class="nav-link" href="#install">自动安装</a>
-        <a class="github-link" href="https://github.com/lengjingxu/feishu-codex-bridge" target="_blank" rel="noreferrer" aria-label="在 GitHub 查看源代码">
+        <a class="nav-link" href="#install">安装说明</a>
+        <a class="github-link" href="https://github.com/yanpeigong/QingNiao" target="_blank" rel="noreferrer" aria-label="在 GitHub 查看源代码">
           <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2.23c-3.23.7-3.91-1.37-3.91-1.37-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.71.08-.71 1.17.08 1.78 1.2 1.78 1.2 1.04 1.78 2.72 1.27 3.38.97.1-.75.41-1.27.74-1.56-2.58-.29-5.29-1.29-5.29-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.47.11-3.05 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.76 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.58.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.72 5.39-5.31 5.68.42.36.79 1.07.79 2.16v3.2c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .7Z"/></svg>
           <span>GitHub</span>
         </a>
@@ -879,32 +875,32 @@
     <main id="top">
       <section class="hero">
         <div>
-          <p class="kicker">开源，本地优先，无需公网 Webhook</p>
-          <h1>离开电脑，<strong>继续 Codex。</strong></h1>
-          <p class="hero-copy">把本机 Codex 接入飞书。一个项目一个群，一个会话一个话题。用手机查看实时进度、处理审批、补充输入，并继续同一个上下文。</p>
+          <p class="kicker">蓬山此去无多路，青鸟殷勤为探看。</p>
+          <h1 aria-label="QingNiao · 青鸟">QingNiao<strong>青鸟</strong></h1>
+          <p class="hero-copy">人已离开书桌，话还可以接着说。私聊青鸟，发「项目」，选中 Mac 或服务器上的项目，点开 Codex 会话。读完上文，就在卡片里写下下一句。</p>
           <div class="hero-actions">
-            <button class="button js-copy" type="button" data-copy-target="agentPrompt">复制给 Agent 安装 <span aria-hidden="true">↗</span></button>
-            <a class="button secondary" href="#use">看完整使用流程</a>
+            <a class="button" href="https://github.com/yanpeigong/QingNiao/blob/main/AGENT_INSTALL.md" target="_blank" rel="noreferrer">查看安装说明 <span aria-hidden="true">↗</span></a>
+            <a class="button secondary" href="#capabilities">了解用法</a>
           </div>
           <div class="micro-proof" aria-label="产品特性">
-            <span>代码和会话留在本机</span>
+            <span>仅本人可用</span>
             <span>App Secret 本机加密</span>
-            <span>MIT 开源</span>
+            <span>MIT 许可</span>
           </div>
         </div>
 
-        <div class="bridge-visual" aria-label="飞书话题中的 Codex 执行示意">
+        <div class="bridge-visual" aria-label="飞书私聊中 Codex 会话卡片示意">
           <div class="chat-window">
-            <div class="chat-head"><span>Codex · opencraft</span><span>长连接在线</span></div>
-            <div class="topic-path"><span>项目群</span><span>›</span><b>话题：发布介绍页</b></div>
+            <div class="chat-head"><span>青鸟 · OpenCraft</span><span>长连接在线</span></div>
+            <div class="topic-path"><span>本地 Mac</span><span>›</span><b>更新介绍页</b></div>
             <div class="messages">
-              <div class="bubble">把最新改动测试通过后发布，并把结果发回这个话题。</div>
+              <div class="bubble">把刚才改的介绍页再测一遍，看看手机上能不能正常显示。</div>
               <div class="agent-reply">
                 <strong>Codex 正在执行</strong>
                 <div class="progress-line" aria-hidden="true"></div>
-                <div class="agent-meta"><span>测试 88 / 88</span><span>正在等待 CI</span></div>
+                <div class="agent-meta"><span>测试 88 / 88</span><span>正在检查窄屏布局</span></div>
               </div>
-              <div class="approval"><span>需要批准：创建并合并 PR</span><button type="button" tabindex="-1">批准</button></div>
+              <div class="approval"><span>请求运行布局测试</span><button type="button" tabindex="-1">批准</button></div>
             </div>
           </div>
           <div class="local-tag">⌂ LOCAL CODEX</div>
@@ -916,8 +912,8 @@
   <div class="shell">
     <section class="section" id="use">
       <div class="section-heading">
-        <h2>五步，从项目到会话</h2>
-        <p>这不是概念图。下面按真实飞书操作还原一次完整使用过程：主 Agent 负责找到项目和创建群；项目群中的任务会自动变成新的话题对话，Codex 只在话题里创建 Session 并回复。</p>
+        <h2>可选的项目群</h2>
+        <p>日常使用只需私聊。想把不同会话分到独立话题时，给青鸟发「项目群」，选择项目后打开或创建私人群。下面保留了旧版流程演示，界面以当前飞书卡片为准。</p>
       </div>
 
       <div class="product-demo" data-product-demo data-playing="false">
@@ -925,7 +921,7 @@
           <div class="demo-step-list" role="tablist" aria-label="飞书使用流程">
             <button class="demo-step is-active" id="demoStep1" type="button" role="tab" aria-selected="true" aria-controls="demoScene" data-demo-step="0">
               <span class="demo-step-number">01</span>
-              <span class="demo-step-title">告诉主 Agent“项目”</span>
+              <span class="demo-step-title">私聊发「项目群」</span>
             </button>
             <button class="demo-step" id="demoStep2" type="button" role="tab" aria-selected="false" aria-controls="demoScene" data-demo-step="1">
               <span class="demo-step-number">02</span>
@@ -963,69 +959,69 @@
           <div class="feishu-window" aria-label="模拟飞书对话窗口">
             <div class="feishu-topbar">
               <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <strong>飞书 · Feishu Codex Bridge</strong>
-              <span class="demo-online">本机 Bridge 在线</span>
+              <strong>飞书 · QingNiao · 青鸟</strong>
+              <span class="demo-online">本机在线</span>
             </div>
             <div class="feishu-scene" id="demoScene" role="tabpanel" aria-labelledby="demoStep1"></div>
           </div>
           <div class="demo-caption" aria-hidden="true">
-            <span><strong data-demo-caption-title>入口只有一个：</strong> <span data-demo-caption-copy>私聊主 Agent，不需要记命令。</span></span>
+            <span><strong data-demo-caption-title>先打开群管理面板</strong> <span data-demo-caption-copy>在私聊里发「项目群」。</span></span>
             <span>项目群 = 工作区&nbsp;&nbsp;·&nbsp;&nbsp;话题 = Codex Session</span>
           </div>
-          <p class="sr-only" aria-live="polite" data-demo-live>步骤 1：私聊主 Agent，发送“项目”。</p>
+          <p class="sr-only" aria-live="polite" data-demo-live>第一步，在私聊里发「项目群」。</p>
         </div>
       </div>
 
       <template data-demo-template="0">
         <aside class="feishu-sidebar">
-          <div class="sidebar-user"><span class="user-avatar">L</span><span>冷帅的飞书</span></div>
+          <div class="sidebar-user"><span class="user-avatar">我</span><span>我的飞书</span></div>
           <div class="sidebar-label">置顶</div>
-          <div class="chat-row active"><span class="chat-avatar">A</span><span>主 Agent</span></div>
+          <div class="chat-row active"><span class="chat-avatar">青</span><span>青鸟</span></div>
           <div class="sidebar-label">最近会话</div>
           <div class="chat-row"><span class="chat-avatar project">搭</span><span>Codex · 搭配小程序</span></div>
         </aside>
         <div class="feishu-main">
           <header class="conversation-head">
-            <div class="conversation-title"><strong>主 Agent</strong><span>项目入口与会话管理</span></div>
+            <div class="conversation-title"><strong>青鸟</strong><span>项目入口与会话管理</span></div>
             <span class="head-action">机器人</span>
           </header>
           <div class="conversation">
             <div class="message-list">
               <div class="message-row user">
-                <div class="message-bubble">项目</div>
+                <div class="message-bubble">项目群</div>
                 <span class="message-avatar">我</span>
               </div>
               <div class="message-row">
-                <span class="message-avatar agent">A</span>
-                <div class="message-bubble"><div class="message-name">主 Agent</div>正在读取这台电脑上最近使用的 Codex 项目…</div>
+                <span class="message-avatar agent">青</span>
+                <div class="message-bubble"><div class="message-name">青鸟</div>正在读取这台电脑上最近使用的 Codex 项目…</div>
               </div>
             </div>
-            <div class="composer-static">发送消息给主 Agent</div>
+            <div class="composer-static">发送消息给青鸟</div>
           </div>
         </div>
       </template>
 
       <template data-demo-template="1">
         <aside class="feishu-sidebar">
-          <div class="sidebar-user"><span class="user-avatar">L</span><span>冷帅的飞书</span></div>
+          <div class="sidebar-user"><span class="user-avatar">我</span><span>我的飞书</span></div>
           <div class="sidebar-label">置顶</div>
-          <div class="chat-row active"><span class="chat-avatar">A</span><span>主 Agent</span></div>
+          <div class="chat-row active"><span class="chat-avatar">青</span><span>青鸟</span></div>
           <div class="sidebar-label">最近会话</div>
           <div class="chat-row"><span class="chat-avatar project">搭</span><span>Codex · 搭配小程序</span></div>
         </aside>
         <div class="feishu-main">
           <header class="conversation-head">
-            <div class="conversation-title"><strong>主 Agent</strong><span>项目入口与会话管理</span></div>
+            <div class="conversation-title"><strong>青鸟</strong><span>项目入口与会话管理</span></div>
             <span class="head-action">机器人</span>
           </header>
           <div class="conversation">
             <div class="message-list">
               <div class="message-row user">
-                <div class="message-bubble">项目</div>
+                <div class="message-bubble">项目群</div>
                 <span class="message-avatar">我</span>
               </div>
               <div class="message-row">
-                <span class="message-avatar agent">A</span>
+                <span class="message-avatar agent">青</span>
                 <div class="project-picker">
                   <h3>选择一个本机项目</h3>
                   <p>最近使用的 3 个工作区，点击即可进入。</p>
@@ -1057,16 +1053,16 @@
 
       <template data-demo-template="2">
         <aside class="feishu-sidebar">
-          <div class="sidebar-user"><span class="user-avatar">L</span><span>冷帅的飞书</span></div>
+          <div class="sidebar-user"><span class="user-avatar">我</span><span>我的飞书</span></div>
           <div class="sidebar-label">置顶</div>
-          <div class="chat-row"><span class="chat-avatar">A</span><span>主 Agent</span></div>
+          <div class="chat-row"><span class="chat-avatar">青</span><span>青鸟</span></div>
           <div class="sidebar-label">项目群</div>
           <div class="chat-row active new"><span class="chat-avatar project">OC</span><span>Codex · OpenCraft</span></div>
           <div class="chat-row"><span class="chat-avatar project">搭</span><span>Codex · 搭配小程序</span></div>
         </aside>
         <div class="feishu-main">
           <header class="conversation-head">
-            <div class="conversation-title"><strong>主 Agent</strong><span>项目入口与会话管理</span></div>
+            <div class="conversation-title"><strong>青鸟</strong><span>项目入口与会话管理</span></div>
             <span class="head-action">机器人</span>
           </header>
           <div class="conversation">
@@ -1076,11 +1072,11 @@
                 <span class="message-avatar">我</span>
               </div>
               <div class="message-row">
-                <span class="message-avatar agent">A</span>
+                <span class="message-avatar agent">青</span>
                 <div class="creation-card">
                   <div class="success-mark">✓</div>
                   <h3>项目群已创建</h3>
-                  <p>“Codex · OpenCraft”已经绑定本机工作区。以后这个项目的任务都从群里的话题开始。</p>
+                  <p>「Codex · OpenCraft」已绑定本机工作区。你可以在群里开话题，也可以继续用私聊卡片。</p>
                   <span class="open-group">进入项目群 <span aria-hidden="true">→</span></span>
                 </div>
               </div>
@@ -1092,9 +1088,9 @@
 
       <template data-demo-template="3">
         <aside class="feishu-sidebar">
-          <div class="sidebar-user"><span class="user-avatar">L</span><span>冷帅的飞书</span></div>
+          <div class="sidebar-user"><span class="user-avatar">我</span><span>我的飞书</span></div>
           <div class="sidebar-label">置顶</div>
-          <div class="chat-row"><span class="chat-avatar">A</span><span>主 Agent</span></div>
+          <div class="chat-row"><span class="chat-avatar">青</span><span>青鸟</span></div>
           <div class="sidebar-label">项目群</div>
           <div class="chat-row active"><span class="chat-avatar project">OC</span><span>Codex · OpenCraft</span></div>
           <div class="chat-row"><span class="chat-avatar project">搭</span><span>Codex · 搭配小程序</span></div>
@@ -1109,8 +1105,8 @@
               <div class="topic-empty">
                 <div>
                   <div class="topic-empty-mark">#</div>
-                  <h3>一个话题，一条独立工作线</h3>
-                  <p>直接写任务，不需要 @机器人。发送后 Bridge 会自动新增话题对话并创建 Codex Session；Codex 不在项目群主对话中回复。</p>
+                  <h3>一个话题，一个会话</h3>
+                  <p>在新话题里发送第一条任务，青鸟就会为它创建独立的 Codex 会话。</p>
                 </div>
               </div>
             </div>
@@ -1125,9 +1121,9 @@
 
       <template data-demo-template="4">
         <aside class="feishu-sidebar">
-          <div class="sidebar-user"><span class="user-avatar">L</span><span>冷帅的飞书</span></div>
+          <div class="sidebar-user"><span class="user-avatar">我</span><span>我的飞书</span></div>
           <div class="sidebar-label">置顶</div>
-          <div class="chat-row"><span class="chat-avatar">A</span><span>主 Agent</span></div>
+          <div class="chat-row"><span class="chat-avatar">青</span><span>青鸟</span></div>
           <div class="sidebar-label">项目群</div>
           <div class="chat-row"><span class="chat-avatar project">OC</span><span>Codex · OpenCraft</span></div>
           <div class="topic-thread"><span>更新产品介绍页</span></div>
@@ -1150,7 +1146,7 @@
                 <div class="session-card">
                   <div class="session-head">
                     <div class="session-head-row"><h3>Codex 正在实现</h3><span class="session-badge">Session 已绑定</span></div>
-                    <p>Codex 只在当前话题对话中回复；后续消息继续同一个上下文。</p>
+                    <p>在这个话题里继续回复，Codex 会记得上文。</p>
                   </div>
                   <div class="session-body">
                     <div class="session-event"><span>分析介绍页结构</span><span>完成</span></div>
@@ -1168,14 +1164,14 @@
 
     <section class="section" id="capabilities">
       <div class="section-heading">
-        <h2>它把 Codex 变成什么</h2>
-        <p>不是把消息简单转发给一个机器人，而是把本机真实的 Codex 会话映射成飞书里可管理、可恢复、可协作的远程工作台。</p>
+        <h2>一张卡片，接着聊</h2>
+        <p>用手机打开飞书，私聊青鸟。选中会话后，历史、提问和答复都在这张卡片里。</p>
       </div>
       <div class="runway">
-        <article class="runway-step"><h3>按项目组织工作</h3><p>Bridge 从 Codex 历史会话和允许的目录中发现本地项目。选择项目后自动创建私有话题群，一个群只对应一个本地工作区。</p></article>
-        <article class="runway-step"><h3>按话题隔离会话</h3><p>在项目群中新建一个飞书原生话题，就会创建一个独立 Codex Session；也可以把历史 Session 恢复成话题继续，不需要接触任何 ID。</p></article>
-        <article class="runway-step"><h3>远程掌握执行过程</h3><p>Codex 的回复、工具进度、关键里程碑和最终结果持续回到同一话题。状态卡支持手动刷新与自动同步，只更新卡片，不会刷屏或重新执行任务。</p></article>
-        <article class="runway-step"><h3>直接处理任务阻塞</h3><p>当 Codex 等待批准或需要补充信息时，在飞书卡片里完成确认；也可以停止任务、追加要求并继续同一个上下文。</p></article>
+        <article class="runway-step"><h3>选项目</h3><p>发送「项目」，选本地 Mac 或已授权的服务器，再选项目。标记为只读的服务器只能查看历史和同步进度。</p></article>
+        <article class="runway-step"><h3>读上文</h3><p>点会话标题查看历史，点「展开全文」读长回复和代码。想从头开始，就点「新会话」。</p></article>
+        <article class="runway-step"><h3>在卡片里聊</h3><p>在卡片内输入，点「发送」。进度和回复会原地更新。点「换会话」切换显示，原来的记录依然保留。</p></article>
+        <article class="runway-step"><h3>处理审批</h3><p>需要确认时，青鸟会单独发来审批卡。核对主机、目录和命令后再决定是否批准。要中断任务，发送 <code>/stop</code>。</p></article>
       </div>
     </section>
 
@@ -1183,39 +1179,34 @@
 
   <section class="proof-band" aria-label="技术边界">
     <div class="shell proof-row">
-      <div class="proof-item"><strong>项目群 = 本地工作区</strong><span>一个目录一个私有群，项目边界清楚。</span></div>
-      <div class="proof-item"><strong>一个话题 = 一个 Codex 会话</strong><span>并行任务互不串线，重启后仍能恢复。</span></div>
-      <div class="proof-item"><strong>飞书 = 远程控制台</strong><span>看进度、做审批、补输入、继续追问。</span></div>
+      <div class="proof-item"><strong>私聊卡片</strong><span>切换会话时，卡片只显示新选中的对话。</span></div>
+      <div class="proof-item"><strong>普通消息</strong><span>在飞书底部发送的内容会留在私聊记录里。</span></div>
+      <div class="proof-item"><strong>私人项目群</strong><span>一个群对应一个项目，一个话题对应一个会话。</span></div>
     </div>
   </section>
 
   <div class="shell">
     <section class="section" id="install">
       <div class="section-heading">
-        <h2>把安装交给 Agent</h2>
-        <p>仓库提供面向本机 Agent 的安装说明。Agent 负责拉取、构建、运行 setup 和启动后台服务；扫码、授权与管理员确认仍由你本人完成。</p>
+        <h2>在 Mac 上部署青鸟</h2>
+        <p>这是为个人使用准备的 macOS 版本。当前实现要求本机授权清单恰好包含 21 个项目目录。仓库不含私人清单和凭据，部署前请先阅读安装说明。</p>
       </div>
 
       <div class="agent-task">
         <div class="task-intro">
           <h3>复制这段，交给 Agent</h3>
-          <p>适用于 Codex、Claude Code、Cursor 等能操作本机终端的 Agent。安装完成后，日常工作都从飞书的项目群和话题开始。</p>
+          <p>也可以让本机 Codex 协助检查环境、构建和验证。请亲自核对授权目录，并在飞书里确认身份和权限。</p>
         </div>
         <div class="task-panel">
-          <pre id="agentPrompt">请安装并启动 Feishu Codex Bridge：
-https://github.com/lengjingxu/feishu-codex-bridge
+          <pre id="agentPrompt">请按 QingNiao 的安装说明检查我的 Mac 并协助部署。
+https://github.com/yanpeigong/QingNiao/blob/main/AGENT_INSTALL.md
 
-严格按照仓库根目录 AGENT_INSTALL.md 执行：
-1. 校验来源，只从上述公开 GitHub 仓库获取源码；
-2. 安装依赖并构建项目；
-3. 运行 setup，展示飞书官方二维码或确认链接给我；
-4. 扫码和管理员审批由我本人完成；
-5. 不要显示、复制或转存 App Secret；
-6. 启动后台服务并用 status 验证运行状态；
-7. 最后报告安装目录、版本、服务状态和仍需人工完成的步骤。</pre>
+先核对现有安装和本机授权清单。清单不完整时请停在配置步骤，不要自行补入目录。
+由我本人扫码确认飞书授权。不要显示或上传任何密钥、私人清单或会话。
+完成后请报告验证结果和仍需处理的事项。</pre>
           <div class="task-actions">
             <button class="button copy-button js-copy" type="button" data-copy-target="agentPrompt">复制安装任务</button>
-            <a class="nav-link" href="https://github.com/lengjingxu/feishu-codex-bridge/blob/main/AGENT_INSTALL.md" target="_blank" rel="noreferrer">查看 Agent 安装说明</a>
+            <a class="nav-link" href="https://github.com/yanpeigong/QingNiao/blob/main/AGENT_INSTALL.md" target="_blank" rel="noreferrer">查看 Agent 安装说明</a>
             <span class="copy-status" aria-live="polite"></span>
           </div>
         </div>
@@ -1223,13 +1214,13 @@ https://github.com/lengjingxu/feishu-codex-bridge
 
       <div class="permission-layout" style="margin-top: 72px;">
         <div class="permission-copy">
-          <h2>首次安装，只确认一次</h2>
-          <p><code>setup</code> 会打开飞书官方确认页，预填 Bridge 运行需要的机器人、消息、群聊和卡片能力。你检查并确认后，凭据直接进入本机加密密钥库。</p>
+          <h2>首次授权</h2>
+          <p><code>setup</code> 会提供飞书官方确认链接和二维码，列出青鸟所需的机器人、消息、群聊和卡片权限。你检查并确认后，凭据直接进入本机加密密钥库。</p>
           <ul class="permission-list">
-            <li>Agent 安装依赖、构建项目并运行 <code>setup</code></li>
+            <li>准备授权清单，构建项目后运行 <code>setup</code></li>
             <li>你在飞书官方页面确认应用和权限</li>
             <li>管理员发布应用版本并设置可用范围</li>
-            <li>Agent 启动后台服务并用 <code>status</code> 验证</li>
+            <li>启动服务，私聊青鸟验证项目列表</li>
           </ul>
         </div>
         <aside class="official-flow">
@@ -1237,8 +1228,8 @@ https://github.com/lengjingxu/feishu-codex-bridge
           <div class="qr-shape" aria-hidden="true"></div>
           <ol>
             <li>私聊机器人发送“项目”</li>
-            <li>进入自动创建的项目话题群</li>
-            <li>新建话题，开始远程使用 Codex</li>
+            <li>选择主机和项目，点开会话</li>
+            <li>在卡片中输入消息并点「发送」</li>
           </ol>
           <a href="https://open.feishu.cn/document/mcp_open_tools/integrating-agents-with-feishu/overview" target="_blank" rel="noreferrer">查看飞书官方接入文档 ↗</a>
         </aside>
@@ -1248,14 +1239,14 @@ https://github.com/lengjingxu/feishu-codex-bridge
     <section class="section">
       <div class="security">
         <div>
-          <h2>云端只展示介绍，本机才运行 Agent</h2>
-          <p>这个公开页面由 GitHub Pages 静态托管，只提供项目说明和安装任务。它不接收 App Secret，不连接你的 Codex，不读取本机代码，也不代理飞书消息。</p>
+          <h2>消息经过哪里</h2>
+          <p>青鸟在 Mac 上运行。卡片显示的会话内容、项目名称和回复会经飞书传输并可能留存。请只在本人私聊或仅含本人和机器人的私人群中使用。</p>
         </div>
         <div class="boundary">
-          <div><strong>代码与 Codex 会话</strong><span>保留在用户设备，由本机 Codex 管理。</span></div>
+          <div><strong>代码与 Codex 会话</strong><span>由所选 Mac 或服务器上的 Codex 处理。</span></div>
           <div><strong>飞书 App Secret</strong><span>由 CLI 直接写入本机加密密钥库。</span></div>
-          <div><strong>消息通道</strong><span>Bridge 主动建立飞书 WebSocket 长连接。</span></div>
-          <div><strong>公开页面</strong><span>只承载介绍、GitHub 链接和可复制安装任务。</span></div>
+          <div><strong>消息通道</strong><span>青鸟从 Mac 主动连接飞书长连接服务。</span></div>
+          <div><strong>本页演示</strong><span>使用示例数据，不接入真实会话。</span></div>
         </div>
       </div>
     </section>
@@ -1263,22 +1254,22 @@ https://github.com/lengjingxu/feishu-codex-bridge
     <section class="section" aria-labelledby="faq-title">
       <div class="section-heading">
         <h2 id="faq-title">常见问题</h2>
-        <p>先确认边界，再决定是否安装。所有核心实现都可以在公开仓库中审阅。</p>
+        <p>安装前，可以先在仓库里查看源代码和授权要求。</p>
       </div>
       <div class="faq">
-        <details><summary>需要一台公网服务器吗？</summary><p>不需要。Bridge 在你的电脑上运行，主动连接飞书长连接服务。开发机无需公网 IP、域名或入站端口。</p></details>
-        <details><summary>页面上的按钮会直接创建飞书应用吗？</summary><p>不会。按钮只复制安装任务给你的本机 Agent。真正的创建与授权通过本机 CLI 拉起飞书官方确认页完成，避免凭据经过介绍页服务器。</p></details>
-        <details><summary>一个群里的多个任务会串线吗？</summary><p>项目群中的每个飞书原生话题都绑定一个独立 Codex Session。Bridge 会持久化话题与 Session 的映射，重启后可以继续。</p></details>
+        <details><summary>需要一台公网服务器吗？</summary><p>不需要。青鸟在 Mac 上运行，主动连接飞书。开发机无需公网 IP、域名或入站端口。</p></details>
+        <details><summary>页面上的按钮会直接创建飞书应用吗？</summary><p>不会。本页提供安装说明和可复制的安装任务。真正的创建与授权通过本机 CLI 拉起飞书官方确认页完成，避免凭据经过介绍页服务器。</p></details>
+        <details><summary>一个群里的多个任务会串线吗？</summary><p>项目群中的每个飞书原生话题都绑定一个独立 Codex Session。青鸟在本机保存话题与会话的对应关系，重启后可以继续。</p></details>
         <details><summary>安装时会申请哪些飞书能力？</summary><p>主要用于收发话题消息、创建私有项目群、更新进度卡片、处理审批按钮，以及读取用户主动发送的文件。飞书官方确认页会展示完整差异，只有用户确认后才生效。</p></details>
-        <details><summary>谁可以控制我的本机 Agent？</summary><p>Bridge 支持用户、群聊和管理员白名单。正式使用前应限制飞书应用可用范围，并在本机配置最小必要的项目目录。</p></details>
+        <details><summary>谁可以控制我的本机 Agent？</summary><p>仅限绑定的飞书账号。请将飞书应用的可用范围限制为自己，避免向项目群添加其他成员或机器人。</p></details>
       </div>
     </section>
   </div>
 
   <footer>
     <div class="shell footer-row">
-      <span>Feishu Codex Bridge · MIT License · 2026</span>
-      <span>公开页面运行于 GitHub Pages · <a href="https://github.com/lengjingxu/feishu-codex-bridge" target="_blank" rel="noreferrer">审阅源代码</a></span>
+      <span>QingNiao · 青鸟 · MIT License · 2026</span>
+      <span>© 2026 Lark Channel Bridge contributors · <a href="https://github.com/yanpeigong/QingNiao" target="_blank" rel="noreferrer">审阅源代码</a></span>
     </div>
   </footer>
 
@@ -1299,18 +1290,18 @@ https://github.com/lengjingxu/feishu-codex-bridge
       const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const duration = 4200;
       const captions = [
-        ["入口只有一个：", "私聊主 Agent，不需要记命令。"],
-        ["项目来自本机：", "清单读取允许访问的 Codex 工作区。"],
-        ["点击即建群：", "群与本地目录自动完成一对一绑定。"],
-        ["任务就是话题：", "首条消息同时成为话题标题和任务要求。"],
-        ["回复只在话题里：", "Bridge 自动新增话题对话，Codex 不在项目群主对话回复。"],
+        ["先打开群管理面板", "在私聊里发「项目群」。"],
+        ["选择项目", "从已授权目录中选择工作区。"],
+        ["确认创建", "将私人群与选定项目绑定。"],
+        ["新建话题", "发出第一条消息，开始独立会话。"],
+        ["继续对话", "在同一话题内查看进度，接着提问。"],
       ];
       const announcements = [
-        "步骤 1：私聊主 Agent，发送“项目”。",
-        "步骤 2：主 Agent 返回本机项目清单，选择 OpenCraft。",
-        "步骤 3：Bridge 创建并绑定 Codex OpenCraft 项目群。",
-        "步骤 4：进入项目群，直接输入一个新话题。",
-        "步骤 5：Bridge 自动新增话题对话，Codex 创建 Session 并只在该话题中回复。",
+        "第一步，在私聊里发「项目群」。",
+        "第二步，从项目清单中选择 OpenCraft。",
+        "第三步，确认创建并绑定 Codex OpenCraft 项目群。",
+        "第四步，进入项目群，新建话题。",
+        "第五步，在话题内继续 Codex 会话。",
       ];
       let activeStep = 0;
       let timer = 0;

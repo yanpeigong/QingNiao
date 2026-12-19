@@ -4,6 +4,7 @@ import {
   OMP_UI_ANSWER_PREFIX,
   OMP_UI_VALUE_FIELD,
   renderOmpUiRequestCard,
+  renderOmpUiResultCard,
   responseFromOmpUiAction,
 } from './omp-ui';
 
@@ -85,6 +86,45 @@ describe('OMP UI cards', () => {
       { [OMP_UI_MARKER]: true, method: 'approval', action: 'acceptForSession' },
       undefined,
     )).toEqual({ decision: 'acceptForSession' });
+  });
+
+  it('keeps the entire command literal in a non-forwardable CardKit 2.0 approval', () => {
+    const message = 'echo `hello` [link](https://example.com) <at id=all></at>\n' + '*'.repeat(2500) + ' tail';
+    const request = {
+      id: 'ui-test', method: 'approval' as const, title: '【example-host】Codex · 运行命令', message,
+      decisions: ['accept' as const, 'decline' as const, 'cancel' as const],
+    };
+    const card = renderOmpUiRequestCard(request, 'oc_dm');
+    expect(card).toMatchObject({
+      schema: '2.0', config: { update_multi: true, enable_forward: false },
+      body: { elements: [
+        { tag: 'div', text: { tag: 'plain_text', content: request.title } },
+        { tag: 'markdown' },
+        { tag: 'div', text: { tag: 'plain_text', content: message } },
+        { tag: 'column_set', columns: request.decisions.map(action => ({
+          tag: 'column', elements: [{
+            tag: 'button', behaviors: [{ type: 'callback', value: {
+              __omp_ui: true, scope: 'oc_dm', requestId: request.id, method: 'approval', action,
+            } }],
+          }],
+        })) },
+      ] },
+    });
+    const result = renderOmpUiResultCard(request.title, 'declined');
+    expect(result).toMatchObject({ config: { enable_forward: false, update_multi: true } });
+    expect(JSON.stringify(result)).toContain('已拒绝');
+    expect(JSON.stringify(result)).not.toContain(OMP_UI_MARKER);
+  });
+
+  it('labels permissions as turn-scoped for both local and remote requests', () => {
+    for (const prefix of ['', '【example-host】']) {
+      const json = JSON.stringify(renderOmpUiRequestCard({
+        id: 'permissions', method: 'approval', title: prefix + 'Codex · 本轮权限',
+        message: 'read', approvalScope: 'turn', decisions: ['accept', 'decline'],
+      }));
+      expect(json).toContain('允许本轮');
+      expect(json).not.toContain('仅本次允许');
+    }
   });
 
   it('preserves policy-amendment decisions from Codex', () => {

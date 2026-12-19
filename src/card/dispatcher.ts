@@ -1,7 +1,7 @@
 import {isPersonal,requireOwner} from '../private-test';
 import { checkRecipient, matchesPrivateProject, projectTopic, resolveProjectThread } from '../private-channel';
 import type { CardActionEvent, LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk';
-import type { AgentAdapter } from '../agent/types';
+import type { AgentAdapter, AgentUiRequest } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
 import type { ChatModeCache } from '../bot/chat-mode-cache';
 import type { PendingQueue } from '../bot/pending-queue';
@@ -35,7 +35,14 @@ const AGENT_CALLBACK_MARKER = '__codex_cb';
 
 // Codex can reuse request ids across independent app-server processes.
 // A live approval belongs to a specific outgoing Feishu card and task.
-type UiTarget = {taskId:string; requestId:string; scope:string};
+type UiTarget = {
+  taskId: string;
+  requestId: string;
+  scope: string;
+  method: AgentUiRequest['method'];
+  selectionVersion?: symbol;
+  grant?: symbol;
+};
 const uiTargets = new WeakMap<LarkChannel,Map<string,UiTarget>>();
 export function setUiTarget(channel:LarkChannel, messageId:string, target?:UiTarget) {
   let cards = uiTargets.get(channel);
@@ -132,12 +139,16 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
         (task.codexThreadId && task.codexThreadId !== resolved.session))) return;
     if (payload.cmd === 'task.stop' && payload.arg !== task.taskId) return;
     if (isOmpUiPayload(payload)) {
-      if (!project && (deps.workspaces.cwdFor(scope) !== task.cwd ||
-          (task.codexThreadId && deps.sessions.resumeFor(scope,task.cwd) !== task.codexThreadId))) return;
+      if (tag !== 'button' || !task.codexThreadId || !isProjectAllowed(deps.controls.cfg, task.projectKey, operatorId)) return;
+      if (payload.method === 'approval' && payload.action !== 'accept' &&
+          payload.action !== 'decline' && payload.action !== 'cancel') return;
       const target = uiTargets.get(deps.channel)?.get(deps.evt.messageId);
       if (!target || payload.scope !== scope || target.scope !== scope || target.taskId !== task.taskId ||
-          target.requestId !== ompUiRequestId(payload)) return;
-      setUiTarget(deps.channel,deps.evt.messageId);
+          target.method !== payload.method || target.requestId !== ompUiRequestId(payload)) return;
+      if (!project && (deps.workspaces.isBrowsing(scope) || deps.workspaces.cwdFor(scope) !== task.cwd ||
+          deps.workspaces.selectionVersion(scope) !== target.selectionVersion ||
+          (task.cwd.startsWith('ssh://') && (!target.grant || deps.workspaces.remoteGrant(scope, task.cwd) !== target.grant)) ||
+          deps.sessions.resumeFor(scope, task.cwd) !== task.codexThreadId)) return;
     }
   }
   if (isOmpUiPayload(payload)) {
@@ -265,11 +276,18 @@ async function respondToOmpUi(
   const response = responseFromOmpUiAction(payload, formValue);
   const targetScope = typeof payload.scope === 'string' ? payload.scope : scope;
   const submitted = Boolean(requestId && response && deps.activeRuns.respondToUi(targetScope, requestId, response));
-  const status = submitted
-    ? response && 'cancelled' in response
-      ? 'cancelled'
-      : 'submitted'
-    : 'unavailable';
+  // A forged or unoffered decision must not disable a legitimate button.
+  // Consume the binding synchronously on success, before the first await.
+  if (isPersonal(deps.controls.cfg)) {
+    if (!submitted) return;
+    setUiTarget(deps.channel, deps.evt.messageId);
+  }
+  const decision = response && 'decision' in response ? response.decision : undefined;
+  const status = !submitted ? 'unavailable'
+    : response && 'cancelled' in response ? 'cancelled'
+    : decision === 'accept' ? 'approved'
+    : decision === 'decline' ? 'declined'
+    : 'submitted';
 
   log.info('cardAction', 'omp-ui', { scope: targetScope, requestId, submitted, status });
   try {

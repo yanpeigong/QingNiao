@@ -1168,7 +1168,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     ...(threadScoped ? { replyInThread: true } : {}),
   };
 
-  const uiCards = new Map<string, { messageId: string; title: string }>();
+  const uiCards = new Map<string, { messageId: string; title: string; approval: boolean }>();
   let expectedSession = resumeFrom;
   const uiHooks: AgentStreamHooks = {
     async onSystem(sessionId, effectiveCwd) {
@@ -1218,15 +1218,19 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       });
       try {
         const existing = uiCards.get(request.id);
+        const target = {
+          scope, taskId: task.taskId, requestId: request.id, method: request.method,
+          selectionVersion: ticket.selectionVersion, grant: ticket.grant,
+        };
         if (existing) {
           await updateManagedCard(channel, existing.messageId, renderOmpUiRequestCard(request, scope));
           existing.title = request.title;
-          setUiTarget(channel,existing.messageId,{scope,taskId:task.taskId,requestId:request.id});
+          setUiTarget(channel, existing.messageId, target);
           return;
         }
         const sent = await sendManagedCard(channel, chatId, renderOmpUiRequestCard(request, scope), lastMsg.messageId, threadScoped);
-        setUiTarget(channel,sent.messageId,{scope,taskId:task.taskId,requestId:request.id});
-        uiCards.set(request.id, { messageId: sent.messageId, title: request.title });
+        setUiTarget(channel, sent.messageId, target);
+        uiCards.set(request.id, { messageId: sent.messageId, title: request.title, approval: request.method === 'approval' });
       } catch (err) {
         // No request should remain suspended when Feishu cannot show it.
         log.fail('omp-ui', err, { scope, requestId: request.id, method: request.method });
@@ -1247,6 +1251,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       taskStore.update(task.taskId, { status: 'running', stage: '继续执行' });
       const entry = uiCards.get(targetId);
       if (!entry) return;
+      uiCards.delete(targetId);
       setUiTarget(channel,entry.messageId);
       try {
         await updateManagedCard(channel, entry.messageId, renderOmpUiResultCard(entry.title, 'cancelled'));
@@ -1265,7 +1270,14 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     undefined;
 
   const persistTaskState = async (state: RunState): Promise<void> => {
-    taskStore.update(task.taskId, taskPatchFromRunState(state));
+    const patch = taskPatchFromRunState(state);
+    // Other tool events may arrive while one or more cards still need a decision.
+    if (state.terminal === 'running' && handle.pendingUiRequests.size) {
+      const approval = [...handle.pendingUiRequests].some(id => uiCards.get(id)?.approval);
+      patch.status = approval ? 'waiting_approval' : 'waiting_input';
+      patch.stage = approval ? '等待你在飞书确认' : '等待输入';
+    }
+    taskStore.update(task.taskId, patch);
   };
 
   const finishTask = (state: RunState): void => {
@@ -1379,7 +1391,14 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     failTask(err);
     log.fail('stream', err);
   } finally {
-    for (const {messageId} of uiCards.values()) setUiTarget(channel,messageId);
+    for (const [id, {messageId, title}] of uiCards) {
+      setUiTarget(channel, messageId);
+      // A terminal event or /stop can end the stream before ui_cancel is read.
+      if (handle.pendingUiRequests.has(id)) {
+        void updateManagedCard(channel, messageId, renderOmpUiResultCard(title, 'unavailable'))
+          .catch(() => log.warn('omp-ui', 'expired-card-update-failed'));
+      }
+    }
     activeRuns.unregister(scope, run);
     // A new Feishu topic has no session to follow until its first turn. Start
     // following only once, after persistence, without delaying task cleanup.

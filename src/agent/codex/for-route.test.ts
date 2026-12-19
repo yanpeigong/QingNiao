@@ -9,6 +9,14 @@ import type { AgentEvent, AgentRun } from '../types';
 import { CodexAdapter } from './adapter';
 import { agentForRoute } from './for-route';
 import { RemoteEndpoint } from './remote-endpoint';
+import { attachDesktopThread, desktopProject } from '../../project/desktop-membership';
+
+vi.mock('../../project/desktop-membership', () => ({
+  desktopProject: vi.fn((cwd:string, ep:RemoteEndpoint) => ({
+    cwd, hostId:ep.host, projectKind:'remote', projectId:'desktop-remote',
+  })),
+  attachDesktopThread: vi.fn(),
+}));
 
 // The suite uses only the temporary project manifests created by test/setup.ts.
 // Never start a real SSH connection or local app-server, even on a routing bug.
@@ -42,10 +50,11 @@ const old = {
 };
 const policy = {
   cwd: root, runtimeWorkspaceRoots: [root], approvalPolicy: 'on-request',
-  approvalsReviewer: 'user', permissions: 'bridge_private',
+  approvalsReviewer: 'user', permissions: ':workspace',
 };
 type Request = { id?: number; method: string; params: Record<string, unknown> };
 type Scenario = 'normal' | 'writer' | 'offline' | 'disconnect' | 'account' | 'location' | 'unsafe' |
+  'wrongProfile' | 'autoReviewer' | 'noApprovals' | 'wrongThread' |
   'historyIndex' | 'staleIndex' | 'changedAccount' | 'invalidCursor' |
   'dialogue' | 'foreign' | 'missing' | 'busy' | 'approval' | 'activeTurn' | 'workspace' | 'untrustedTools';
 
@@ -147,7 +156,10 @@ class Wire extends EventEmitter {
           ...old, source: 'appServer', id: params.ephemeral ? 'probe' : created,
         };
         return reply({
-          ...policy, thread, activePermissionProfile: { id: 'bridge_private' },
+          ...policy, thread: this.scenario === 'wrongThread' ? {...thread,id:created} : thread,
+          activePermissionProfile: { id: this.scenario === 'wrongProfile' ? 'bridge_private' : ':workspace' },
+          approvalsReviewer: this.scenario === 'autoReviewer' ? 'auto_review' : 'user',
+          approvalPolicy: this.scenario === 'noApprovals' ? 'never' : 'on-request',
           sandbox: {
             type: 'workspaceWrite', writableRoots: this.scenario === 'foreign' ? ['/other'] : [root],
             networkAccess: this.scenario === 'unsafe',
@@ -335,6 +347,7 @@ describe('private remote project routing', () => {
   });
 
   it.each([existing, undefined])('uses the project sandbox on open and turn for session %s', async sessionId => {
+    vi.clearAllMocks();
     const { start, calls, localRun } = setup();
     const events = await collect(start(sessionId));
     const threadId = sessionId ?? created;
@@ -345,12 +358,24 @@ describe('private remote project routing', () => {
     expect(opens).toHaveLength(sessionId ? 0 : 1);
     expect(calls('thread/resume')).toHaveLength(sessionId ? 1 : 0);
     const open = sessionId ? calls('thread/resume')[0] : opens[0];
+    expect(calls('initialize')[0]?.capabilities).toMatchObject({ experimentalApi:true, requiredHumanApproval:true });
     expect(open).toMatchObject(policy);
+    expect(open).not.toHaveProperty('projectId');
+    if (sessionId) {
+      expect(desktopProject).not.toHaveBeenCalled();
+      expect(attachDesktopThread).not.toHaveBeenCalled();
+    } else {
+      expect(desktopProject).toHaveBeenCalledWith(root, expect.objectContaining({host,root}));
+      expect(attachDesktopThread).toHaveBeenCalledWith(expect.objectContaining({
+        hostId:host, cwd:root, projectId:'desktop-remote',
+      }),created);
+    }
     expect(calls('turn/start')).toEqual([expect.objectContaining({ ...policy, threadId })]);
     expect(localRun).not.toHaveBeenCalled();
   });
 
-  it.each(['account', 'workspace', 'location', 'unsafe', 'foreign', 'missing', 'busy', 'activeTurn', 'offline', 'untrustedTools'] as const)(
+  it.each(['account', 'workspace', 'location', 'unsafe', 'foreign', 'missing', 'busy', 'activeTurn', 'offline',
+    'untrustedTools', 'wrongProfile', 'autoReviewer', 'noApprovals', 'wrongThread'] as const)(
     'blocks a turn without fallback when encountering %s', async scenario => {
       const { start, calls, localRun } = setup(scenario);
       const events = await collect(start(existing));

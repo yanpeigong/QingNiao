@@ -10,6 +10,10 @@ export class RemoteAccessError extends Error {
 type Entry = { host:string; root:string };
 const approved=readPrivateFile<Entry[]>('remote-projects.json') ?? [];
 
+// Use the built-in desktop profile for SSH. The old table below remains
+// available to Codex when loading a rollout that names bridge_private.
+export const REMOTE_PROFILE = ':workspace';
+
 // Only constant code and a base64-encoded directory cross the SSH command
 // boundary. The task, thread, approvals and user input travel over JSONL.
 const bootstrap = `
@@ -25,7 +29,7 @@ if not binary or binary.resolve().parent==root or root in binary.resolve().paren
 os.chdir(cwd)
 if os.getcwd()!=cwd: sys.exit(72)
 flags=[
-  'default_permissions="bridge_private"',
+  'default_permissions="${REMOTE_PROFILE}"',
   'permissions.bridge_private.filesystem={":minimal"="read",'+json.dumps(str(binary.resolve()))+'="read",":workspace_roots"="write"}',
   'permissions.bridge_private.network.enabled=false',
   'approval_policy="on-request"', 'approvals_reviewer="user"',

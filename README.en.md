@@ -49,6 +49,14 @@ Tap **换会话** (Switch conversation) to replace the conversation on the card.
 
 The card accepts up to 1,000 characters per message and shows up to 10 turns per page. QingNiao checks the current conversation for updates about every five seconds. Requests for approval or additional input appear in separate cards.
 
+### Approve actions in Feishu
+
+When Codex asks for approval during a Feishu task, check the host, directory, operation, and reason. Approved commands may run outside the sandbox. **仅本次允许** approves one action. **允许本轮** grants the listed permissions until the end of the current turn. The available buttons depend on Codex. QingNiao excludes persistent rules and session-wide grants.
+
+Only the registered owner can respond in the original chat. Cards expire on resolution or disconnect. If QingNiao cannot deliver the request or show the full action, it stops the task. Approve tasks started in the desktop app there.
+
+When you send the first message in a new Feishu chat, QingNiao matches its host and directory to a Codex project on your Mac. If the desktop still shows the thread under Recents, find it by the first message, open it once, then check the project list. Resuming an existing thread preserves its ID and assignment.
+
 ## Run on your Mac
 
 This macOS build is for **one owner**. Keep the Mac awake, online, and running the bridge. QingNiao opens an outbound WebSocket connection to Feishu, so you don’t need a public endpoint.
@@ -79,7 +87,9 @@ Scan the QR code with your own Feishu account during setup. Once the bridge is o
 
 Register the SSH connection and project in Codex on your Mac, then configure the [approved hosts and directories (中文)](AGENT_INSTALL.md#远程项目). QingNiao checks project discovery, history access, and task execution separately. A project marked **只读** (Read-only) lets you browse history but cannot run tasks.
 
-To run remote tasks, use the same ChatGPT account and workspace on both hosts. The server must support a restricted sandbox. Remote tasks currently accept text only.
+Use the same ChatGPT account and workspace on both hosts. QingNiao resumes the original thread ID and works directly on the server. The desktop and Feishu use separate connections. Wait for the current turn to finish before switching. If a writer lock remains, release the thread in the original client first.
+
+Remote tasks accept text only. They use the built-in `:workspace` profile on start, resume, and each turn. Command network access is off by default and approvals go to the owner on request. This profile can read outside the project and may allow writes to temporary directories. Local Mac projects retain the existing `bridge_private` file limits. On servers without user namespaces, sandboxed commands may still fail. An approval card appears only when Codex requests permission.
 
 ## Where your messages go
 

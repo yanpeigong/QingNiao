@@ -62,7 +62,7 @@ export function responseFromOmpUiAction(
 
 export function renderOmpUiRequestCard(request: AgentUiRequest, scope?: string): object {
   const elements: object[] = [
-    markdown(`**${escapeMd(request.title)}**`),
+    { tag: 'div', text: { tag: 'plain_text', content: request.title, text_size: 'heading-3' } },
     markdown(introText(request)),
   ];
 
@@ -72,38 +72,34 @@ export function renderOmpUiRequestCard(request: AgentUiRequest, scope?: string):
   }
 
   if (request.method === 'approval') {
-    elements.push(markdown(request.message));
+    // Keep every character of the command, path and permissions visible,
+    // including markdown punctuation, links and Feishu mention syntax.
+    elements.push(plainText(request.message));
     const labels: Record<string, { text: string; type: 'primary' | 'default' | 'danger' }> = {
-      accept: { text: '仅本次允许', type: 'primary' },
+      accept: { text: request.approvalScope === 'turn' ? '允许本轮' : '仅本次允许', type: 'primary' },
       acceptForSession: { text: '本会话允许', type: 'default' },
       decline: { text: '拒绝', type: 'danger' },
       cancel: { text: '取消任务', type: 'default' },
     };
-    elements.push({
-      tag: 'action',
-      actions: request.decisions.map((decision) => {
-        if (typeof decision === 'string') {
-          const label = labels[decision] ?? { text: decision, type: 'default' as const };
-          return button(label.text, label.type, callbackValue(request, decision, scope));
-        }
-        const execPolicy = 'acceptWithExecpolicyAmendment' in decision;
-        return button(
-          execPolicy ? '允许并记住此命令规则' : '允许并记住此网络规则',
-          'default',
-          { ...callbackValue(request, 'decision', scope), decision },
-        );
-      }),
-    });
+    elements.push(buttonRow(request.decisions.map((decision) => {
+      if (typeof decision === 'string') {
+        const label = labels[decision] ?? { text: decision, type: 'default' as const };
+        return button(label.text, label.type, callbackValue(request, decision, scope));
+      }
+      const execPolicy = 'acceptWithExecpolicyAmendment' in decision;
+      return button(
+        execPolicy ? '允许并记住此命令规则' : '允许并记住此网络规则',
+        'default',
+        { ...callbackValue(request, 'decision', scope), decision },
+      );
+    })));
   } else if (request.method === 'confirm') {
-    elements.push(markdown(request.message));
-    elements.push({
-      tag: 'action',
-      actions: [
-        button('确认', 'primary', callbackValue(request, 'confirm', scope)),
-        button('否', 'default', callbackValue(request, 'deny', scope)),
-        button('取消', 'danger', callbackValue(request, 'cancel', scope)),
-      ],
-    });
+    elements.push(plainText(request.message));
+    elements.push(buttonRow([
+      button('确认', 'primary', callbackValue(request, 'confirm', scope)),
+      button('否', 'default', callbackValue(request, 'deny', scope)),
+      button('取消', 'danger', callbackValue(request, 'cancel', scope)),
+    ]));
   } else if (request.method === 'select') {
     elements.push(form(request, [
       {
@@ -176,14 +172,18 @@ export function renderOmpUiRequestCard(request: AgentUiRequest, scope?: string):
   return shell('等待你的确认', elements);
 }
 
-export function renderOmpUiResultCard(title: string, status: 'submitted' | 'cancelled' | 'unavailable'): object {
-  const text =
-    status === 'submitted'
-      ? '✅ 已提交。'
-      : status === 'cancelled'
-        ? '已取消，助手会按取消处理。'
-        : '! 当前任务已结束，无法提交这个交互。';
-  return shell('交互已处理', [markdown(`**${escapeMd(title)}**`), markdown(text)]);
+export function renderOmpUiResultCard(
+  title: string,
+  status: 'submitted' | 'approved' | 'declined' | 'cancelled' | 'unavailable',
+): object {
+  const text = {
+    submitted: '已提交。',
+    approved: '已同意请求。',
+    declined: '已拒绝请求。',
+    cancelled: '请求已关闭，无法再次提交。',
+    unavailable: '当前任务已结束，无法提交这个交互。',
+  }[status];
+  return shell('交互已处理', [plainText(title), plainText(text)]);
 }
 
 function form(request: AgentUiRequest, elements: object[], scope?: string): object {
@@ -231,8 +231,19 @@ function form(request: AgentUiRequest, elements: object[], scope?: string): obje
 function shell(summary: string, elements: object[]): object {
   return {
     schema: '2.0',
-    config: { summary: { content: summary } },
+    config: { update_multi: true, enable_forward: false, summary: { content: summary } },
     body: { elements },
+  };
+}
+
+function plainText(content: string): object {
+  return { tag: 'div', text: { tag: 'plain_text', content } };
+}
+
+function buttonRow(buttons: object[]): object {
+  return {
+    tag: 'column_set', flex_mode: 'flow', horizontal_spacing: 'small',
+    columns: buttons.map(button => ({ tag: 'column', width: 'auto', elements: [button] })),
   };
 }
 
@@ -274,7 +285,9 @@ function introText(request: AgentUiRequest): string {
     case 'form':
       return `助手需要你一次回答 ${request.questions.length} 个问题。`;
     case 'approval':
-      return '助手需要你决定是否授权这项操作。';
+      return request.approvalScope === 'turn'
+        ? '请核对权限范围。允许后，权限持续到本轮任务结束。'
+        : '请核对下方操作。批准的命令可能在沙箱外执行。';
   }
 }
 

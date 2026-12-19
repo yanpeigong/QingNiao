@@ -531,6 +531,71 @@ it('drops unauthorized group senders, attachments, stale projects, changed membe
   } finally {await close();}
 },9000);
 
+it('uses the real DM card callback only once for its live owner, session and approval', async () => {
+  const {msg, first, owner, dm, sessions, workspaces, handlers, taskStore, close} = await privateRemoteContext();
+  let release!: () => void;
+  const block = new Promise<void>(resolve => { release = resolve; });
+  const respondToUi = vi.fn(() => true).mockReturnValueOnce(false);
+  const cards: any[] = [];
+  const update = vi.fn(async () => ({code: 0}));
+  io.rawClient.cardkit = {v1: {card: {update, create: async (p: any) => {
+    cards.push(JSON.parse(p.data.data));
+    return {data: {card_id: 'card_dm_' + cards.length}};
+  }}}};
+  io.rawClient.im.v1.message.reply = async () => ({data: {message_id: 'om_dm_' + cards.length}});
+  const request = {method: 'approval', title: 'Codex · 运行命令', message: 'pwd', decisions: ['accept', 'decline']};
+  const press = (n: number, changes = {}, openId = owner) => {
+    const row = cards[n - 1].body.elements.at(-1);
+    const value = row.columns[0].elements[0].behaviors[0].value;
+    return handlers.cardAction({
+      chatId: dm, messageId: 'om_dm_' + n, operator: {openId}, action: {tag: 'button', value: {...value, ...changes}},
+    });
+  };
+  try {
+    await msg('项目 ' + first.hostId);
+    await msg('/use 1');
+    routeAgent.mockImplementationOnce(() => ({run: () => ({
+      events: (async function*() {
+        yield {type: 'system', sessionId: 't-new', cwd: first.cwd};
+        yield {type: 'ui_request', request: {...request, id: 'r-old'}};
+        yield {type: 'ui_cancel', targetId: 'r-old'};
+        yield {type: 'ui_request', request: {...request, id: 'r-current'}};
+        yield {type: 'ui_request', request: {...request, id: 'r-other'}};
+        await block;
+        yield {type: 'done'};
+      })(), respondToUi, stop: async () => { release(); }, waitForExit: async () => true,
+    })}));
+    await msg('test approval in a new conversation');
+    await vi.waitFor(() => expect(cards).toHaveLength(3), {timeout: 2200});
+    expect(cards[1].body.elements[0].text.content).toBe('【' + first.hostId + '】' + request.title);
+    expect(taskStore.latestForScope(dm)?.status).toBe('waiting_approval');
+    expect(sessions.resumeFor(dm, first.cwd)).toBe('t-new');
+    expect(update).toHaveBeenCalledTimes(1);
+    await press(1);
+    await press(2, {}, 'ou_other');
+    await press(2, {action: 'acceptForSession'});
+    await press(2, {method: 'confirm', action: 'confirm'});
+    await press(2, {requestId: 'r-other'});
+    sessions.set(dm, 't-different', first.cwd);
+    await press(2);
+    sessions.set(dm, 't-new', first.cwd);
+    expect(respondToUi).not.toHaveBeenCalled();
+    // The adapter can reject a choice that Codex did not offer.
+    await press(2, {action: 'decline'});
+    expect(respondToUi).toHaveBeenCalledWith('r-current', {decision: 'decline'});
+    expect(update).toHaveBeenCalledTimes(1);
+    await press(2);
+    await press(2);
+    expect(respondToUi).toHaveBeenCalledTimes(2);
+    expect(respondToUi).toHaveBeenLastCalledWith('r-current', {decision: 'accept'});
+    expect(update).toHaveBeenCalledTimes(2);
+    // Re-enabling the same project does not revalidate an earlier approval.
+    workspaces.enableRemote(dm, first.cwd);
+    await press(3);
+    expect(respondToUi).toHaveBeenCalledTimes(2);
+  } finally { release(); await close(); }
+});
+
 it('accepts approvals and stop only from the current owner, task card, project and topic',async()=>{
   const {first,owner,taskStore,localRun,chatId,threadId,rootId,scope,send,press,get,info,api,close}=await privateGroupContext();
   let release!:()=>void;

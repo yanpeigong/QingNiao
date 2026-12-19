@@ -1,6 +1,7 @@
 import type { HistoryPage, HistoryTurn } from '../../project/types';
+import { attachDesktopThread, desktopProject } from '../../project/desktop-membership';
 import { dialogue, HISTORY_PAGE_SIZE, inProgress, legacyDialogue } from './history';
-import { RemoteAccessError, type RemoteEndpoint } from './remote-endpoint';
+import { REMOTE_PROFILE, RemoteAccessError, type RemoteEndpoint } from './remote-endpoint';
 import { requireTestRoot, serverOptionsFor, PROJECT_ROOTS } from '../../private-test';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
@@ -28,6 +29,8 @@ type Params = Record<string, unknown>;
 type LocalThread = {
   id: string;
   cwd: string;
+  projectId?: string | null;
+  forkedFromId?: string | null;
   path?: string | null;
   status?: { type?: string };
   source?: unknown;
@@ -52,7 +55,6 @@ type ThreadResult = {
 };
 type ListResult = { data: LocalThread[]; nextCursor?: string | null };
 const USER_SOURCES = ['cli', 'vscode', 'appServer'];
-const PRIVATE_PROFILE = 'bridge_private';
 
 function checkedCwd(value: unknown): string {
   if (typeof value !== 'string' || !value || !PROJECT_ROOTS.includes(value)) throw new Error('项目不在本机授权范围内。');
@@ -82,9 +84,9 @@ function directHistory(thread: LocalThread): boolean {
   return thread.attachedToThreadId == null && thread.parentThreadId == null && !thread.ephemeral;
 }
 
-function privatePolicy(cwd: string) {
+function privatePolicy(cwd: string, remote?: RemoteEndpoint) {
   return {
-    cwd, runtimeWorkspaceRoots: [cwd], permissions: PRIVATE_PROFILE,
+    cwd, runtimeWorkspaceRoots: [cwd], permissions: remote ? REMOTE_PROFILE : 'bridge_private',
     approvalPolicy: 'on-request', approvalsReviewer: 'user',
   };
 }
@@ -285,18 +287,51 @@ export class CodexAppServerClient {
   private async openLocal(method: string, params: Params, cwd: string): Promise<ThreadResult> {
     this.root(cwd);
     await this.checkAccount();
-    const result = await this.rpc<ThreadResult>(method, {...params, ...privatePolicy(cwd)});
+    const policy = privatePolicy(cwd, this.remote);
+    if (method === 'thread/resume' && typeof params.threadId === 'string') this.ready.delete(params.threadId);
+    // Only a new durable thread acquires membership. Never trust a card's
+    // project ID or change the assignment of an existing conversation.
+    const project = method === 'thread/fork' || (method === 'thread/start' && !params.ephemeral)
+      ? desktopProject(cwd, this.remote) : undefined;
+    if (project?.nativeId) {
+      const { project: native } = await this.rpc<{project:{id:string; roots:{path:string}[]}}>(
+        'project/read', {projectId:project.nativeId});
+      if (native?.id !== project.nativeId || native.roots?.length !== 1 || native.roots[0]?.path !== cwd)
+        throw new RemoteAccessError('Codex 项目与已授权的工作目录不一致，已停止创建会话。');
+    }
+    const result = await this.rpc<ThreadResult>(method, {
+      ...params, ...policy,
+      ...(method === 'thread/start' && project?.nativeId ? {projectId:project.nativeId} : {}),
+    });
     const {thread} = result;
     if (!permittedThread(thread, [cwd]) || result.cwd !== cwd ||
-        (this.remote && (thread.attachedToThreadId || thread.status?.type==='active' ||
-          !Array.isArray(result.sandbox?.writableRoots))) ||
+        thread.attachedToThreadId || thread.parentThreadId || thread.status?.type === 'active' ||
         (method === 'thread/resume' && thread.id !== params.threadId) ||
         result.runtimeWorkspaceRoots?.length !== 1 || result.runtimeWorkspaceRoots[0] !== cwd ||
         result.approvalPolicy !== 'on-request' || result.approvalsReviewer !== 'user' ||
-        result.activePermissionProfile?.id !== PRIVATE_PROFILE ||
+        result.activePermissionProfile?.id !== policy.permissions ||
         result.sandbox?.type !== 'workspaceWrite' || result.sandbox.networkAccess !== false ||
-        !result.sandbox.writableRoots?.every(root => root === cwd)) {
+        !Array.isArray(result.sandbox.writableRoots) || !result.sandbox.writableRoots.every(root => root === cwd)) {
       throw new RemoteAccessError('Codex 未确认项目目录或私人版权限配置，已停止操作。');
+    }
+    if (project) {
+      if (thread.ephemeral || (method === 'thread/fork' &&
+          (thread.id === params.threadId || thread.forkedFromId !== params.threadId)))
+        throw new RemoteAccessError('Codex 未确认新会话标识，已停止关联。');
+      // Fork has no projectId parameter. Only the new fork may receive
+      // metadata here, never its source or an existing resumed thread.
+      if (method === 'thread/fork' && project.nativeId && thread.projectId == null) {
+        const updated = await this.rpc<{thread: LocalThread}>('thread/metadata/update', {
+          threadId:thread.id, projectId:project.nativeId,
+        });
+        if (updated.thread?.id !== thread.id || updated.thread.cwd !== cwd)
+          throw new RemoteAccessError('无法核实新分支的项目归属。');
+        thread.projectId = updated.thread.projectId;
+      }
+      if ((thread.projectId ?? undefined) !== project.nativeId)
+        throw new RemoteAccessError('Codex 返回的项目归属不符，未发送任务。');
+      await this.checkAccount();
+      attachDesktopThread(project, thread.id);
     }
     this.ready.set(thread.id, cwd);
     if (method === 'thread/start') this.fresh.add(thread.id);
@@ -358,7 +393,7 @@ export class CodexAppServerClient {
       const args = {threadId, input: p.input, additionalContext: p.additionalContext};
       if (method === 'turn/steer') return this.rpc(method, {...args, expectedTurnId: p.expectedTurnId});
       this.fresh.delete(threadId);
-      return this.rpc(method, {...args, clientUserMessageId: p.clientUserMessageId, model: p.model, ...privatePolicy(cwd)});
+      return this.rpc(method, {...args, clientUserMessageId: p.clientUserMessageId, model: p.model, ...privatePolicy(cwd, this.remote)});
     }
     if (method === 'thread/resume' && this.fresh.has(threadId)) {
       // A new, empty thread may not be in the indexed history until its first turn.
@@ -426,6 +461,7 @@ export class CodexAppServerClient {
     }
     const child = this.child;
     this.child = undefined;
+    if (child && this.privateTest) for (const notify of this.disconnectHandlers) notify();
     if (child && child.exitCode === null) {
       child.kill('SIGTERM');
       await new Promise<void>((resolve) => {
@@ -488,10 +524,10 @@ export class CodexAppServerClient {
       if (text) log.warn('codex', 'stderr', { text: text.slice(0, 500) });
     });
     child.once('exit',disconnected);
-    if(this.remote) child.stdout.once('end',()=>disconnected());
+    if(this.privateTest) child.stdout.once('end',()=>disconnected());
     await this.requestBeforeInitialized('initialize', {
       clientInfo: { name: 'feishu_codex_bridge', title: 'Feishu Codex Bridge', version: '0.1.0' },
-      capabilities: { experimentalApi: true },
+      capabilities: { experimentalApi: true, ...(this.privateTest && { requiredHumanApproval: true }) },
     });
     this.write({ method: 'initialized', params: {} });
     if(this.remote) {
@@ -538,14 +574,14 @@ export class CodexAppServerClient {
       this.pending.delete(id as number);
       clearTimeout(entry.timer);
       const error = message.error as { message?: string } | undefined;
+      if (error && this.privateTest && /already has an active writer|another writer|thread is locked/i.test(error.message??'')) {
+        entry.reject(new RemoteAccessError('这个会话仍被其他 Codex 进程占用。请先在原客户端关闭该会话，或在飞书选择其他会话。未发送本次任务。'));
+        return;
+      }
       if (error && this.remote) {
-        if(/already has an active writer|another writer|thread is locked/i.test(error.message??'')) {
-          entry.reject(new RemoteAccessError('这个会话仍被其他 Codex 进程占用。请先在原客户端关闭该会话，或在飞书选择其他会话。未发送本次任务。'));
-          return;
-        }
         const sandbox=/bwrap|bubblewrap|sandbox helper|user namespace|landlock/i.test(error.message??'');
         entry.reject(new RemoteAccessError(sandbox
-          ? '这台服务器无法启动受限沙箱，仅可查看。请让服务器管理员检查用户命名空间和 bubblewrap。'
+          ? '远程沙箱启动失败，本次操作已停止。请检查服务器的用户命名空间和 bubblewrap 配置。'
           : '远程 Codex 未能完成请求，请检查登录状态、项目权限和会话状态。'));
       }
       else if (error) entry.reject(new Error(error.message ?? 'Codex app-server request failed'));
@@ -559,6 +595,11 @@ export class CodexAppServerClient {
     };
     if ('id' in message && (typeof message.id === 'number' || typeof message.id === 'string')) {
       const request = { ...notification, id: message.id };
+      if (this.privateTest && (!this.serverRequests.size ||
+          !(request.params?.threadId || request.params?.conversationId))) {
+        this.write({ id: message.id, error: { code: -32601, message: 'Unsupported private client request' } });
+        return;
+      }
       for (const handler of this.serverRequests) handler(request);
       return;
     }

@@ -137,7 +137,9 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
           ...closeStreamingText(state.blocks),
           {
             kind: 'text',
-            content: `助手需要用户交互：**${evt.request.title}**\n\n已发送交互卡片，请在那里完成操作。`,
+            content: evt.request.method === 'approval'
+              ? '请在飞书审批卡上核对操作和权限。'
+              : `助手需要用户交互：**${evt.request.title}**\n\n已发送交互卡片，请在那里完成操作。`,
             streaming: false,
           },
         ],
@@ -150,7 +152,7 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
         ...state,
         blocks: [
           ...closeStreamingText(state.blocks),
-          { kind: 'text', content: `交互已取消：${evt.targetId}`, streaming: false },
+          { kind: 'text', content: '这项请求已关闭。', streaming: false },
         ],
         footer: state.footer === 'waiting_input' ? null : state.footer,
       };

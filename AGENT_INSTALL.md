@@ -49,7 +49,15 @@ node dist/cli.js run --skip-check-lark-cli
 
 ## 远程项目
 
-只用本机项目时可以跳过这一步。连接服务器前，先在 Mac 的 Codex 桌面端添加 SSH 主机和项目，确认 SSH 可在批处理模式下连接，且已核实主机密钥。远端需要 Python 3、可用的 SQLite 会话记录和已登录的 Codex。执行任务还要求两端使用同一 ChatGPT 账号与工作区，远程 Codex 支持 stdio app-server 和受限沙箱。
+只用本机项目时可以跳过这一步。连接服务器前，先在 Mac 的 Codex 桌面端添加 SSH 主机和项目，确认 SSH 可在批处理模式下连接，且已核实主机密钥。远端需要 Python 3、可用的 SQLite 会话记录和已登录的 Codex。执行任务还要求两端使用同一 ChatGPT 账号与工作区，远程 Codex 支持 stdio app-server、内置 `:workspace` 和按需人工审批。
+
+用独立会话验证单次命令审批。确认飞书显示正确的主机和命令，且只有本人可以处理。保留已有会话引用的 `bridge_private` 配置。无需迁移历史或更改全局权限。若普通命令受容器限制，检查 Codex 是否发出了审批请求。不要将沙箱失败自动转换为授权。
+
+### 会话归属
+
+新会话先按已授权的主机和目录匹配桌面项目。存在原生项目映射时，青鸟用 `project/read` 核对根目录，再把原生 ID 传给 `thread/start`。SSH 服务器可以没有自己的项目列表，桌面项目 ID 仍由 Mac 管理。
+
+当前版本依赖 Mac 上 Codex 的内部设置格式。青鸟在 `~/.codex/.codex-global-state.sqlite` 的版本 1 设置表中，仅为新会话补充缺失的 `thread-project-assignments` 和 `thread-project-membership-host-ids` 条目。已有归属冲突、已手动移出项目、登记不唯一或数据库版本不匹配时停止关联。升级 Codex 后应复测。打开会话可刷新桌面端缓存。
 
 | 文件 | 示例内容 | 用途 |
 | --- | --- | --- |

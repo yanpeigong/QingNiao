@@ -21,7 +21,7 @@ export type AgentUiRequest =
   | { id: string; method: 'input'; title: string; placeholder?: string; timeout?: number }
   | { id: string; method: 'editor'; title: string; prefill?: string; promptStyle?: boolean }
   | { id: string; method: 'form'; title: string; questions: AgentUiQuestion[]; timeout?: number }
-  | { id: string; method: 'approval'; title: string; message: string; decisions: AgentApprovalDecision[]; timeout?: number };
+  | { id: string; method: 'approval'; title: string; message: string; decisions: AgentApprovalDecision[]; approvalScope?: 'turn'; timeout?: number };
 
 export type AgentUiResponse =
   | { value: string }

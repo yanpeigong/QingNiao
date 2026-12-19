@@ -2,6 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { CodexAdapter } from './adapter';
 import { CodexAppServerClient } from './app-server';
 import type { AgentEvent } from '../types';
+import { attachDesktopThread, desktopProject } from '../../project/desktop-membership';
+
+vi.mock('../../project/desktop-membership', () => ({
+  desktopProject: vi.fn((cwd: string) => ({cwd, hostId:'local', projectKind:'local', projectId:'mac', nativeId:'native'})),
+  attachDesktopThread: vi.fn(),
+}));
 
 vi.mock('../../private-test', () => ({
   PROJECT_ROOTS: ['/alpha', '/beta'],
@@ -26,13 +32,15 @@ const loaded = (thread = legacy) => ({
   sandbox:{type:'workspaceWrite',writableRoots:[],networkAccess:false},
 });
 const goodServer: Rpc = async (method, p) => {
+  if (method === 'project/read') return {project:{id:'native',roots:[{path:root}]}};
   if (method === 'thread/list') {
     return p.cursor ? {data:[second],nextCursor:null} : {data:[legacy,wrong,remote,archived], nextCursor:'c'};
   }
   if (method === 'thread/read') return {thread:legacy};
   if (method === 'thread/resume') return loaded();
-  if (method === 'thread/fork') return loaded({...legacy,id:'forked'});
-  if (method === 'thread/start') return loaded({...legacy,source:'appServer',id:'new'});
+  if (method === 'thread/fork') return loaded({...legacy,id:'forked',forkedFromId:'existing'} as typeof legacy);
+  if (method === 'thread/metadata/update') return {thread:{id:'forked',cwd:root,projectId:p.projectId}};
+  if (method === 'thread/start') return loaded({...legacy,source:'appServer',id:'new',projectId:p.projectId} as typeof legacy);
   if (method === 'turn/start') return {turn:{id:'turn'}};
   if (method === 'model/list') return {data:[]};
   return {};
@@ -103,7 +111,34 @@ describe('private local sessions',()=>{
     const {threadId}=await adapter.createSession(root);
     await client.request('thread/resume',{threadId,cwd:root});
     await client.request('turn/start',{threadId,cwd:root,input:[]});
-    expect(send).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send).toHaveBeenCalledWith('thread/start',expect.objectContaining({projectId:'native'}));
+    expect(attachDesktopThread).toHaveBeenCalledWith(expect.objectContaining({projectId:'mac'}),'new');
+  });
+  it('ignores caller-supplied projects and leaves existing sessions and temporary probes alone',async()=>{
+    vi.clearAllMocks();
+    const {client,send}=fixture();
+    await client.request('thread/resume',{threadId:'existing',cwd:root,projectId:'spoofed'});
+    await client.request('thread/start',{cwd:root,ephemeral:true,projectId:'spoofed'});
+    expect(desktopProject).not.toHaveBeenCalled();
+    expect(attachDesktopThread).not.toHaveBeenCalled();
+    await client.request('thread/start',{cwd:root,projectId:'spoofed'});
+    expect(send).toHaveBeenLastCalledWith('thread/start',expect.objectContaining({projectId:'native'}));
+    expect(JSON.stringify(send.mock.calls)).not.toContain('spoofed');
+    expect(attachDesktopThread).toHaveBeenCalledTimes(1);
+  });
+  it.each(['wrongRoot','wrongProject','sameFork'])('never binds or runs after %s',async scenario=>{
+    vi.clearAllMocks();
+    const {client,send}=fixture(async(method,p)=>{
+      if (method==='project/read' && scenario==='wrongRoot') return {project:{id:'native',roots:[{path:'/beta'}]}};
+      if (method==='thread/start') return loaded({...legacy,id:'new'});
+      if (method==='thread/fork') return loaded();
+      return goodServer(method,p);
+    });
+    await expect(client.request(scenario==='sameFork'?'thread/fork':'thread/start',{threadId:'existing',cwd:root})).rejects.toThrow();
+    await expect(client.request('turn/start',{cwd:root,threadId:'new'})).rejects.toThrow();
+    expect(send).not.toHaveBeenCalledWith('thread/metadata/update',expect.anything());
+    expect(attachDesktopThread).not.toHaveBeenCalled();
   });
   it('keeps a missing historical session intact instead of silently creating a replacement',async()=>{
     const {adapter,send}=fixture(async(method,p)=>{
@@ -133,9 +168,10 @@ describe('private local sessions',()=>{
     const run=adapter.run({cwd:root, prompt:'test'});
     const iterator=run.events[Symbol.asyncIterator]();
     await iterator.next();
+    await new Promise(resolve => setImmediate(resolve));
     (client as unknown as {handleLine:(s:string)=>void}).handleLine(JSON.stringify({
       method:'item/commandExecution/requestApproval', id:3, params:{
-        threadId:'new', command:'test', availableDecisions:['accept','acceptForSession','decline','cancel'],
+        threadId:'new', turnId:'turn', cwd:root, command:'test', availableDecisions:['accept','acceptForSession','decline','cancel'],
       },
     }));
     const event=(await iterator.next()).value;

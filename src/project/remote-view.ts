@@ -59,9 +59,15 @@ export async function showRemoteProject(ctx:CommandContext,project:Project,args=
       meta.push('','数据时间 · '+stamp(result.titles.asOf));
     }
     if(showList || !rows.length) nav.push(pageBtn(page,'立即刷新'));
-    meta.push('只读 · 每 15 秒检查'+(Number.isFinite(view.until)?'至 '+clock(view.until):'，发 /sync stop 停止'));
+    const enabled=ctx.workspaces.remoteEnabled?.(chat,project.cwd);
+    meta.push((enabled?'已启用私聊任务':'只读')+' · 每 15 秒检查'+(Number.isFinite(view.until)?'至 '+clock(view.until):'，发 /sync stop 停止'));
+    if(result.status==='live') nav.push({text:'私聊使用',value:{revision,cmd:'project.work',arg:id}});
     nav.push(back,hosts);
-    return projectFeedbackCard(label,meta.join('\n'),nav);
+    // Split navigation into a second row on small screens.
+    const card = projectFeedbackCard(label,meta.join('\n'),nav.slice(0,-2)) as {elements:object[]};
+    const footer = projectFeedbackCard('', '', nav.slice(-2)) as {elements:object[]};
+    card.elements.push(footer.elements.at(-1)!);
+    return card;
   }
 
   async function load() {

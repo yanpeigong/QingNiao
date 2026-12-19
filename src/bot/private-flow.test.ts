@@ -10,11 +10,17 @@ import { JsonTaskStore } from '../task/store';
 import { WorkspaceStore } from '../workspace/store';
 import { SessionStore } from '../session/store';
 import { paths } from '../config/paths';
-import { HOSTS, ROUTES, hostForRoute, routeForToken } from '../project/routes';
+import { HOSTS, ROUTES, hostForRoute, routeForToken, remoteProjects, routeToken } from '../project/routes';
+import type { AgentRunOptions } from '../agent/types';
+
+const { routeAgent, refresh } = vi.hoisted(() => ({
+  routeAgent: vi.fn(), refresh: vi.fn(() => true),
+}));
+vi.mock('../agent/codex/for-route', () => ({ agentForRoute: routeAgent }));
 
 const {io}=vi.hoisted(()=>({io:{on:vi.fn(),connect:vi.fn(),disconnect:vi.fn(),send:vi.fn(),updateCard:vi.fn(),getChatMode:vi.fn(),rawClient:{} as any}}));
 vi.mock('@larksuiteoapi/node-sdk',async original=>({...await original<object>(),createLarkChannel:()=>io}));
-vi.mock('../project/routes',async original=>({...await original<object>(),refreshRemoteProjects:()=>true}));
+vi.mock('../project/routes',async original=>({...await original<object>(),refreshRemoteProjects:refresh}));
 vi.mock('../project/remote-sync',()=>({syncTitles:vi.fn(async()=>({
   status:'live',titles:{asOf:new Date().toISOString(),items:['first','b','c','d','e','last'],more:false}
 }))}));
@@ -104,7 +110,7 @@ it('checks owner, card selection, DM resume, read-only archive, private topic an
   for(const host of HOSTS.slice(1)){
     await press(hostButton(host));
     expect(lastCard().header.title.content).toContain(host);
-    expect(button('私聊使用')).toBeUndefined();
+    expect(button('私聊使用').value.cmd).toBe('project.work');
     expect(button('创建项目群')).toBeUndefined();
     const remoteChoice=button('查看项目');
     const route=routeForToken(remoteChoice.value.arg)!;
@@ -124,12 +130,12 @@ it('checks owner, card selection, DM resume, read-only archive, private topic an
     expect(JSON.stringify(lastCard())).toContain('/sync stop');
     await msg('/sync stop');
     expect(io.send.mock.calls.at(-1)?.[1]?.markdown).toContain('停止');
-    await msg('/sessions');
+    await msg('/sync');
     await press(button('返回项目列表'));
     expect(lastCard().header.title.content).toContain(host);
     await press(button('查看项目'));
     await msg('continue');
-    expect(io.send.mock.calls.at(-1)?.[1]?.markdown).toContain('服务器项目仅供查看');
+    expect(io.send.mock.calls.at(-1)?.[1]?.markdown).toContain('当前仅浏览服务器项目');
     expect(run).not.toHaveBeenCalled();
     await msg('项目');
   }
@@ -170,3 +176,227 @@ it('checks owner, card selection, DM resume, read-only archive, private topic an
   expect(run).toHaveBeenCalledTimes(2);
  }finally{await bridge.disconnect(); paths.appDir=saved}
 },10000);
+
+it('requires a new explicit grant after switching projects, revisiting a host or restarting', async () => {
+  const dir=await mkdtemp(join(tmpdir(),'remote-grant-'));
+  const file=join(dir,'ws.json');
+  const ws=new WorkspaceStore(file);
+  const first=remoteProjects()[0]!;
+  const other=remoteProjects().find(p=>p.hostId!==first.hostId)!;
+  const dm='oc_owner';
+  expect(()=>ws.enableRemote(dm,first.cwd)).toThrow();
+  ws.selectHost(dm,first.hostId!);
+  ws.setCwd(dm,first.cwd);
+  expect(ws.remoteEnabled(dm,first.cwd)).toBe(false);
+  expect(()=>ws.enableRemote(dm,other.cwd)).toThrow();
+  expect(()=>ws.enableRemote(dm,PROJECT_ROOTS[0]!)).toThrow();
+  ws.enableRemote(dm,first.cwd);
+  const grant=ws.remoteGrant(dm,first.cwd);
+  expect(grant).toBeDefined();
+  expect(ws.remoteEnabled('oc_other',first.cwd)).toBe(false);
+  expect(ws.remoteEnabled(dm,other.cwd)).toBe(false);
+  await ws.flush();
+  const restored=new WorkspaceStore(file);
+  await restored.load();
+  expect(restored.cwdFor(dm)).toBe(first.cwd);
+  expect(restored.remoteEnabled(dm,first.cwd)).toBe(false);
+  ws.setCwd(dm,first.cwd);
+  expect(ws.remoteEnabled(dm,first.cwd)).toBe(false);
+  ws.enableRemote(dm,first.cwd);
+  expect(ws.remoteGrant(dm,first.cwd)).not.toBe(grant);
+  ws.selectHost(dm,other.hostId!);
+  expect(ws.remoteEnabled(dm,first.cwd)).toBe(false);
+  await ws.flush();
+});
+
+async function privateRemoteContext() {
+  const dir=await mkdtemp(join(tmpdir(),'private-remote-'));
+  const saved=paths.appDir;
+  paths.appDir=dir;
+  const owner='ou_example', dm='oc_dm';
+  const cfg:any={accounts:{app:{id:'demo',secret:'fake',tenant:'feishu'}},preferences:personalPreferences(owner)};
+  const controls:any={cfg,processId:'dummy'};
+  const sessions=new SessionStore(join(dir,'sessions.json'));
+  const workspaces=new WorkspaceStore(join(dir,'workspaces.json'));
+  const projectCatalog=new LocalProjectCatalog(cfg);
+  const projectBindings=new JsonProjectBindingStore(join(dir,'projects.json'));
+  projectBindings.registerProjects(await projectCatalog.list());
+  const taskStore=new JsonTaskStore(join(dir,'tasks.json'));
+  const localRun=vi.fn();
+  const agent:any={id:'codex',displayName:'Codex',run:localRun,listRecentSessions:async()=>[],listSessions:async()=>[]};
+  const first=remoteProjects()[0]!, other=remoteProjects().find(p=>p.hostId!==first.hostId)!;
+  const run=vi.fn((options:AgentRunOptions)=>({
+    events:(async function*(){
+      yield {type:'system',sessionId:options.sessionId??'t-created',cwd:options.cwd};
+      yield {type:'text',delta:'OK'};
+      yield {type:'done'};
+    })(),stop:vi.fn(),waitForExit:async()=>true,
+  }));
+  routeAgent.mockImplementation((_local:any,cwd:string)=>({
+    ...agent,run,listSessions:async()=>[{cwd,status:'idle',name:'demo title',preview:'',threadId:'t-remote',updatedAt:1}],
+  }));
+  io.on.mockClear(); io.send.mockClear(); io.updateCard.mockClear();
+  let i=0;
+  io.send.mockImplementation(async()=>({messageId:'om_'+(++i)}));
+  io.getChatMode.mockImplementation(async (id:string)=>id===dm?'p2p':'group');
+  io.rawClient={im:{v1:{message:{patch:async (p:any)=>{
+    await io.updateCard(p.path.message_id,JSON.parse(p.data.content));return {code:0};
+  }}}}};
+  const bridge=await startChannel({agent,cfg,controls,sessions,workspaces,projectCatalog,projectBindings,taskStore});
+  const handlers=io.on.mock.calls[0]![0];
+  const msg=(content:string,overrides:Record<string,unknown>={})=>handlers.message({
+    content,messageId:'om_in'+(++i),chatId:dm,senderId:owner,chatType:'p2p',mentions:[],resources:[],
+    createTime:Date.now(),rawContentType:'text',...overrides,
+  });
+  const click=(cmd:string,arg:string,openId=owner)=>handlers.cardAction({
+    chatId:dm,messageId:'om_'+(++i),operator:{openId},action:{value:{cmd,arg},tag:'button'},
+  });
+  const settle=()=>new Promise(resolve=>setTimeout(resolve,730));
+  const close=async()=>{
+    refresh.mockReturnValue(true);
+    await bridge.disconnect();
+    paths.appDir=saved;
+  };
+  return {msg,click,first,other,owner,dm,workspaces,sessions,taskStore,localRun,run,settle,close};
+}
+
+it('dispatches an owner-selected remote session or new text turn only to its own host',async()=>{
+  const {msg,click,first,other,owner,dm,workspaces,sessions,taskStore,localRun,run,settle,close}=await privateRemoteContext();
+  try {
+    await msg('项目 '+first.hostId);
+    await click('project.work',routeToken(first.cwd),'ou_not_owner');
+    expect(workspaces.remoteEnabled(dm,first.cwd)).toBe(false);
+    await msg('/use 1');
+    expect(workspaces.remoteEnabled(dm,first.cwd)).toBe(true);
+    await msg('/resume 1');
+    expect(sessions.resumeFor(dm,first.cwd)).toBe('t-remote');
+    await msg('other',{senderId:'ou_unknown'});
+    await msg('different chat',{chatId:'oc_elsewhere'});
+    await msg('group',{chatId:'oc_group',chatType:'group'});
+    await msg('quoted',{replyToMessageId:'om_local'});
+    await msg('file',{resources:[{type:'file',fileKey:'key'}]});
+    await msg('local card',{rawContentType:'interactive'});
+    expect(taskStore.list()).toHaveLength(0);
+    await msg('continue remote');
+    await vi.waitFor(()=>expect(run).toHaveBeenCalledTimes(1),{timeout:2200});
+    expect(run.mock.calls[0]?.[0]).toMatchObject({
+      cwd:first.cwd,sessionId:'t-remote',prompt:'continue remote',imagePaths:[],
+    });
+    expect(taskStore.latestForScope(dm)).toMatchObject({
+      projectKey:first.projectKey,createdBy:owner,cwd:first.cwd,codexThreadId:'t-remote',
+    });
+    await msg('/new');
+    expect(sessions.getRaw(dm)).toBeUndefined();
+    await msg('new remote task');
+    await vi.waitFor(()=>expect(run).toHaveBeenCalledTimes(2),{timeout:2200});
+    expect(run.mock.calls[1]?.[0]).toMatchObject({cwd:first.cwd,prompt:'new remote task',sessionId:undefined});
+    expect(sessions.resumeFor(dm,first.cwd)).toBe('t-created');
+
+    await msg('recalled grant');
+    workspaces.setCwd(dm,first.cwd);
+    workspaces.enableRemote(dm,first.cwd);
+    await settle();
+    expect(run).toHaveBeenCalledTimes(2);
+    await msg('deleted project');
+    refresh.mockReturnValue(false);
+    await settle();
+    refresh.mockReturnValue(true);
+    expect(run).toHaveBeenCalledTimes(2);
+    await msg('wrong session');
+    sessions.set(dm,'t-other',first.cwd);
+    await settle();
+    expect(run).toHaveBeenCalledTimes(2);
+    await msg('switched host');
+    workspaces.selectHost(dm,other.hostId!);
+    workspaces.setCwd(dm,other.cwd);
+    workspaces.enableRemote(dm,other.cwd);
+    sessions.set(dm,'t-other',other.cwd);
+    await settle();
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(localRun).not.toHaveBeenCalled();
+    expect(taskStore.list()).toHaveLength(2);
+    await click('remote.action',routeToken(first.cwd)+' session.open t-remote');
+    expect(sessions.resumeFor(dm,other.cwd)).toBe('t-other');
+    routeAgent.mockImplementationOnce(()=>{throw new Error('offline');});
+    await msg('unavailable agent');
+    await settle();
+    expect(taskStore.latestForScope(dm)).toMatchObject({status:'failed',cwd:other.cwd});
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(localRun).not.toHaveBeenCalled();
+  } finally { await close(); }
+},13_000);
+
+it('binds owner steering and stop to the current active remote task',async()=>{
+  const {msg,click,first,dm,workspaces,sessions,taskStore,localRun,close}=await privateRemoteContext();
+  let release!:()=>void;
+  const block=new Promise<void>(resolve=>{release=resolve;});
+  const stop=vi.fn(async()=>{release();});
+  const submitPrompt=vi.fn(async()=>true);
+  try {
+    await msg('项目 '+first.hostId);
+    await click('project.work',routeToken(first.cwd));
+    expect(workspaces.remoteEnabled(dm,first.cwd)).toBe(true);
+    routeAgent.mockImplementationOnce(()=>({run:()=>({
+      events:(async function*(){
+        yield {type:'system',sessionId:'t-running',cwd:first.cwd};
+        await block;
+        yield {type:'done'};
+      })(),stop,submitPrompt,waitForExit:async()=>true,
+    })}));
+    await msg('work');
+    await vi.waitFor(()=>expect(sessions.resumeFor(dm,first.cwd)).toBe('t-running'),{timeout:2200});
+    const id=taskStore.latestForScope(dm)!.taskId;
+    expect(JSON.stringify(io.send.mock.calls)).toContain(JSON.stringify({cmd:'task.stop',arg:id}));
+    await msg('second turn');
+    await msg('! from stranger',{senderId:'ou_other'});
+    await msg('! attachment',{resources:[{type:'image',fileKey:'image'}]});
+    expect(submitPrompt).not.toHaveBeenCalled();
+    await msg('! clarify');
+    expect(submitPrompt).toHaveBeenCalledWith('steer','! clarify',undefined,undefined);
+    await click('task.stop','task_stale');
+    await click('task.stop',id,'ou_other');
+    expect(stop).not.toHaveBeenCalled();
+    await click('task.stop',id);
+    expect(stop).toHaveBeenCalled();
+    await vi.waitFor(()=>expect(taskStore.get(id)?.status).toBe('cancelled'));
+    expect(taskStore.list()).toHaveLength(1);
+    expect(localRun).not.toHaveBeenCalled();
+  } finally {release();await close();}
+  expect(workspaces.remoteEnabled(dm,first.cwd)).toBe(false);
+});
+
+it('refuses mismatched remote system events and cancels approvals that cannot reach the owner',async()=>{
+  const {msg,first,other,dm,sessions,taskStore,localRun,close}=await privateRemoteContext();
+  const stop=vi.fn(async()=>{});
+  const respondToUi=vi.fn(()=>true);
+  try {
+    await msg('项目 '+first.hostId);
+    await msg('/use 1');
+    await msg('/resume 1');
+    routeAgent.mockImplementationOnce(()=>({run:()=>({
+      events:(async function*(){
+        yield {type:'system',sessionId:'t-bad',cwd:other.cwd};
+        yield {type:'done'};
+      })(),stop,waitForExit:async()=>true,
+    })}));
+    await msg('check bad result');
+    await vi.waitFor(()=>expect(taskStore.latestForScope(dm)?.status).toBe('failed'),{timeout:2200});
+    expect(stop).toHaveBeenCalled();
+    expect(sessions.resumeFor(dm,first.cwd)).toBe('t-remote');
+    expect(sessions.resumeFor(dm,other.cwd)).toBeUndefined();
+    stop.mockClear();
+    // No CardKit mock is installed, so the attempted approval delivery fails.
+    routeAgent.mockImplementationOnce(()=>({run:()=>({
+      events:(async function*(){
+        yield {type:'system',sessionId:'t-remote',cwd:first.cwd};
+        yield {type:'ui_request',request:{id:'r',method:'approval',title:'confirm',message:'check',decisions:['accept','decline']}};
+        yield {type:'done'};
+      })(),stop,respondToUi,waitForExit:async()=>true,
+    })}));
+    await msg('check failed delivery');
+    await vi.waitFor(()=>expect(respondToUi).toHaveBeenCalledWith('r',{cancelled:true}),{timeout:2200});
+    expect(stop).toHaveBeenCalled();
+    expect(taskStore.latestForScope(dm)?.status).toBe('cancelled');
+    expect(localRun).not.toHaveBeenCalled();
+  } finally { await close(); }
+});

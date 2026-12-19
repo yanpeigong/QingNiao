@@ -1,0 +1,77 @@
+import { expect, it, describe, vi } from 'vitest';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { HOSTS, ROUTES, remoteProjects, remoteInfo, keyForRoute, hostForRoute, requireRoute } from './routes';
+import { PROJECT_ROOTS, requireTestRoot, personalPreferences } from '../private-test';
+import { WorkspaceStore } from '../workspace/store';
+import { showRemoteProject } from './remote-view';
+import { LocalProjectCatalog } from './catalog';
+import type { AppConfig } from '../config/schema';
+
+describe('host-specific project inventory',()=>{
+  it('keeps every host separate, including identical remote paths',async()=>{
+    const remote=remoteProjects();
+    expect(HOSTS.length).toBe(5);
+    expect(ROUTES.slice(0,21)).toEqual(PROJECT_ROOTS);
+    expect(remote).toHaveLength(7);
+    expect(new Set(remote.map(p=>p.projectKey)).size).toBe(7);
+    expect(new Set(remote.map(p=>p.cwd)).size).toBe(7);
+    const cfg={preferences:personalPreferences('ou_owner')} as AppConfig;
+    const catalog=new LocalProjectCatalog(cfg);
+    const list=await catalog.list();
+    expect(list.length).toBe(28);
+    expect(HOSTS.map(h=>list.filter(p=>p.hostId===h).length).sort((a,b)=>a-b)).toEqual([1,1,2,3,21]);
+    for(const p of remote){
+      expect(requireRoute(p.cwd)).toBe(p.cwd);
+      expect(keyForRoute(p.cwd)).toBe(p.projectKey);
+      expect(hostForRoute(p.cwd)).toBe(p.hostId);
+      expect((await catalog.get(p.projectKey))?.name).toBe(p.name);
+      expect(()=>requireTestRoot(p.cwd)).toThrow();
+      expect(()=>requireTestRoot(remoteInfo(p.cwd)!.root)).toThrow();
+      expect(()=>requireRoute(p.cwd+'/..')).toThrow();
+    }
+    expect(()=>requireRoute('ssh://unknown/foo')).toThrow();
+    expect(()=>keyForRoute('/root')).toThrow();
+  });
+  it('persists host context, drops the previous project on selection, and rejects unknown viewers and stale cards',async()=>{
+    const wsPath=join(await mkdtemp(join(tmpdir(),'bridge-host-')),'ws.json');
+    const ws=new WorkspaceStore(wsPath);
+    const p=remoteProjects()[0]!;
+    const owner='ou_owner';
+    const chat='oc_dm';
+    ws.setCwd(chat,PROJECT_ROOTS[0]!);
+    ws.selectHost(chat,p.hostId!);
+    expect(ws.cwdFor(chat)).toBeUndefined();
+    ws.setCwd(chat,p.cwd);
+    await ws.flush();
+    const recovered=new WorkspaceStore(wsPath);
+    await recovered.load();
+    expect(recovered.selectedHost(chat)).toBe(p.hostId);
+    expect(recovered.cwdFor(chat)).toBe(p.cwd);
+    const send=vi.fn(async (..._args: unknown[])=>({messageId:'om_test'}));
+    const ctx:any={channel:{send},msg:{chatId:chat,senderId:'ou_other'},chatMode:'p2p',scope:chat,controls:{cfg:{preferences:personalPreferences(owner)}},workspaces:recovered};
+    await showRemoteProject(ctx,p);
+    ctx.msg.senderId=owner;
+    await showRemoteProject(ctx,remoteProjects()[1]!);
+    ctx.chatMode='group';
+    await showRemoteProject(ctx,p);
+    expect(send).not.toHaveBeenCalled();
+    ctx.chatMode='p2p';
+    await showRemoteProject(ctx,p);
+    expect(send).toHaveBeenCalledTimes(1);
+    const card=JSON.stringify(send.mock.calls[0]?.[1]);
+    expect(card.includes(p.hostId!)).toBe(true);
+    expect(card.includes(remoteInfo(p.cwd)!.root)).toBe(true);
+    expect(card.includes('session.open')).toBe(false);
+    expect(card.includes('project.open')).toBe(false);
+    ctx.fromCardAction=true;
+    await showRemoteProject(ctx,p,'page 1 0');
+    expect(send.mock.calls[1]?.[1]).toMatchObject({markdown:expect.stringContaining('另一个项目')});
+    recovered.selectHost(chat,'local');
+    await showRemoteProject(ctx,p);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(recovered.cwdFor(chat)).toBeUndefined();
+    await recovered.flush();
+  });
+});

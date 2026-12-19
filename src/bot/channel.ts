@@ -1,4 +1,4 @@
-import { historyFor } from '../session/history';
+import { historyFor, type CardTurn } from '../session/history';
 import { stopLiveView } from '../project/live-view';
 import { keyForRoute, refreshRemoteProjects, remoteInfo } from '../project/routes';
 import { agentForRoute } from '../agent/codex/for-route';
@@ -290,7 +290,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // unblock arms a fresh quiet-window timer. Net effect: at most one run per
   // chat in flight, and everything sent during a run merges into the next
   // batch (only flushed once 600ms of silence has passed *after* the run).
-  const pending = new PendingQueue(DEBOUNCE_MS, (scope, batch) => {
+  const flush = (scope: string, batch: NormalizedMessage[], inline?: CardTurn) => {
     const firstMsg = batch[0];
     if (!firstMsg) return;
     pending.block(scope);
@@ -301,10 +301,12 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       // Pool slot acquired here, released in finally. Across-the-bridge cap.
       let release: (()=>void) | undefined;
       try {
+        if (inline && !await inline.ready()) return;
         release = await pool.acquire();
         if (signal.aborted) return;
         const mode = await chatModeCache.resolve(channel, firstMsg.chatId);
         await runAgentBatch({
+          inline,
           shutdown: signal,
           channel,
           agent,
@@ -325,11 +327,15 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       } finally {
         start.done();
         release?.();
+        // No-op if runAgentBatch already displayed the terminal state.
+        if (inline) await inline.finish('本轮未正常完成，请确认任务状态后再试。')
+          .catch(() => log.warn('history', 'finish-failed'));
         pending.unblock(scope);
         log.info('flush', 'end');
       }
     });
-  });
+  };
+  const pending = new PendingQueue(DEBOUNCE_MS, flush);
 
   // Counter for stdout reconnect escalation; reset on `reconnected`.
   let consecutiveReconnects = 0;
@@ -379,6 +385,46 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       const work = withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
         if (!await guard.card(evt.operator?.openId, evt.chatId,evt.messageId) || shutdown.signal.aborted) return;
         if (guard.direct(evt.chatId)) chatModeCache.rememberPrivate(evt.chatId);
+        const submit = evt.action.tag === 'button' && /^send_([0-9a-f]{20})$/.exec(evt.action.name ?? '');
+        if (submit) {
+          // A form is one complete plain-text turn. It has no attachments,
+          // quoted message, slash commands or agent-defined callbacks.
+          const chat = evt.chatId;
+          if (!guard.direct(chat) || owner !== requireOwner(controls.cfg) ||
+              !isUserAllowed(controls.cfg, owner) || getAgentBackend(controls.cfg) !== 'codex') return;
+          const form = (evt.raw as {action?: {form_value?: Record<string,unknown>}})?.action?.form_value;
+          const input = form?.codex_prompt;
+          const text = typeof input === 'string' && input.length <= 2000 && Array.from(input).length <= 1000
+            ? input.trim() : '';
+          const route = dmSelection(workspaces, sessions, chat);
+          if (!route.cwd || route.browsing) return;
+          const projectKey = keyForRoute(route.cwd);
+          const inline = historyFor(channel).claim(chat, owner, evt.messageId, submit[1]!, text, Date.now() + 550);
+          if (!inline) return;
+          if (!text) return inline.finish('请输入 1 至 1000 字的消息。');
+          // Checking the bridge from the card must never start a Codex turn.
+          if (text === '/status') {
+            const state = activeRuns.has(chat) ? '执行中' : !pending.idle(chat) ? '准备中' :
+              route.session ? '已连接，当前空闲' : '新会话，等待第一条消息';
+            return inline.finish(state + '。');
+          }
+          if (!pending.idle(chat) || activeRuns.has(chat))
+            return inline.finish('上一条消息仍在处理中，请稍后再发送。');
+          const { cwd, host, session, grant, selectionVersion } = route;
+          if (!isProjectAllowed(controls.cfg, projectKey, owner) ||
+              (host !== 'local' || cwd.startsWith('ssh://')) && !grant)
+            return inline.finish('当前项目不可执行，请重新选择会话。');
+          const msg: NormalizedMessage = {
+            chatId: chat, chatType: 'p2p', senderId: owner, messageId: evt.messageId,
+            rawContentType: 'text', content: text, resources: [], mentions: [],
+            mentionAll: false, mentionedBot: false, createTime: Date.now(),
+          };
+          // A submitted form must never merge with a simultaneous native
+          // message. Use the regular pool, route rechecks and approval path.
+          queuedRoute.set(msg, {cwd, session, grant, selectionVersion, projectKey});
+          flush(chat, [msg], inline);
+          return;
+        }
         await handleCardAction({
           channel,
           evt,
@@ -850,6 +896,7 @@ async function submitToActiveRun(deps: {
 }
 
 interface RunBatchDeps {
+  inline?: CardTurn;
   shutdown: AbortSignal;
   channel: LarkChannel;
   agent: AgentAdapter;
@@ -899,7 +946,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   if (!ticket || deps.shutdown.aborted) return;
   const group = ticket.groupTopic !== undefined;
   const remote = ticket.grant !== undefined || (group && ticket.cwd.startsWith('ssh://'));
-  const changed = () => channel.send(chatId, {
+  const inline = deps.inline;
+  const changed = () => inline ? inline.finish('项目或会话已变更，本次任务未执行。') : channel.send(chatId, {
     markdown:'等待期间项目、会话或授权已变更，本次任务未执行。请确认当前会话后重发。',
   }, {replyTo:lastMsg.messageId, ...(group ? {replyInThread:true} : {})});
   await checkRecipient(channel,chatId);
@@ -995,6 +1043,11 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       batch.every(msg => projectTopic(projectBindings, current, msg)?.codexThreadId === session);
   };
   const resumeFrom = group ? topicBinding?.codexThreadId : sessions.resumeFor(scope, ticket.cwd);
+  if (inline && (!inline.current() || group || batch.length !== 1 || activeRuns.has(scope) ||
+      !isUserAllowed(controls.cfg, firstMsg.senderId) || !isProjectAllowed(controls.cfg, ticket.projectKey, firstMsg.senderId))) {
+    await changed();
+    return;
+  }
   if (!project || project.cwd !== ticket.cwd || project.projectKey !== ticket.projectKey ||
       resumeFrom !== ticket.session || (topicBinding && (topicBinding.projectKey !== ticket.projectKey ||
       topicBinding.createdBy !== requireOwner(controls.cfg))) ||
@@ -1058,7 +1111,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     if (remote && executor === agent) throw new Error('服务器执行通道不可用。');
     run = executor.run({
       prompt,
-      clientUserMessageId: lastMsg.messageId,
+      clientUserMessageId: inline ? task.taskId : lastMsg.messageId,
       title,
       sessionId: resumeFrom,
       cwd,
@@ -1070,6 +1123,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     taskStore.finish(task.taskId, 'failed', {
       error: truncateTaskText(err instanceof Error ? err.message : String(err), 280),
     });
+    if (inline) {
+      await inline.finish('未能启动任务，请检查项目连接及授权。');
+      return;
+    }
     if (remote) {
       await channel.send(chatId, { markdown:'服务器任务启动失败，请检查服务器连接和项目授权。' },
         { replyTo:lastMsg.messageId, ...(group ? {replyInThread:true} : {}) });
@@ -1115,10 +1172,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   let expectedSession = resumeFrom;
   const uiHooks: AgentStreamHooks = {
     async onSystem(sessionId, effectiveCwd) {
-      if (remote || group) {
+      if (remote || group || inline) {
         try {
           if (group) await checkRecipient(channel,chatId);
-          if (effectiveCwd !== cwd || (expectedSession && sessionId !== expectedSession) ||
+          if ((inline && !inline.current()) || effectiveCwd !== cwd || (expectedSession && sessionId !== expectedSession) ||
               (group && !groupStillBound(expectedSession)) ||
               (ticket.grant && !matchesRemote(workspaces, scope, project, ticket.grant)) || deps.shutdown.aborted)
             throw new Error('会话与本次任务不匹配，已停止。');
@@ -1128,6 +1185,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         }
       }
       expectedSession = sessionId;
+      inline?.bind(sessionId);
       taskStore.update(task.taskId, { codexThreadId: sessionId, stage: '已连接 Codex 会话' });
       if (!projectBindings || topicBinding || !nativeTopicId) return;
       const result = await bindNativeTopicSession(projectBindings, {
@@ -1225,7 +1283,22 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   };
 
   try {
-    if (replyMode === 'card') {
+    if (inline) {
+      inline.progress(task.taskId, '正在思考…');
+      const state = await processAgentStream(handle, sessions, scope, cwd, idleTimeoutMs, async state => {
+        await persistTaskState(state);
+        if (state.terminal !== 'running') return;
+        const block = state.blocks.at(-1);
+        const status = state.footer === 'waiting_input' ? '请处理飞书中的审批或输入请求。'
+          : block?.kind === 'text' ? block.content.slice(-220) : footerText(state.footer);
+        if (status) inline.progress(task.taskId, status);
+      }, uiHooks);
+      finishTask(state);
+      const notice = state.terminal === 'done' ? undefined :
+        state.terminal === 'interrupted' ? '已停止任务。' : '本轮执行未完成，请检查任务状态。';
+      const reply = state.blocks.filter(b => b.kind === 'text').map(b => b.content).join('\n');
+      await inline.finish(notice, reply);
+    } else if (replyMode === 'card') {
       const progress = new ReliableProgress(
         channel,
         chatId,
@@ -1310,7 +1383,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     activeRuns.unregister(scope, run);
     // A new Feishu topic has no session to follow until its first turn. Start
     // following only once, after persistence, without delaying task cleanup.
-    if (!resumeFrom && expectedSession && !deps.shutdown.aborted &&
+    if (!inline && !resumeFrom && expectedSession && !deps.shutdown.aborted &&
         taskStore.get(task.taskId)?.status==='succeeded' && agent.readHistory) {
       try {
         const reader=remote ? agentForRoute(agent,cwd) : agent;

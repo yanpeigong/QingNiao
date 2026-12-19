@@ -43,6 +43,10 @@ export class PendingQueue {
     this.maxTotalMessages = Math.max(1, Math.floor(options.maxTotalMessages ?? 1000));
   }
 
+  idle(scope: string): boolean {
+    return !this.blocked.has(scope) && !this.map.has(scope);
+  }
+
   push(scope: string, msg: NormalizedMessage): number {
     const existing = this.map.get(scope);
     if (existing) {

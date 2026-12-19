@@ -11,6 +11,9 @@ export interface HistoryCardData {
   historyOnly?: boolean;
   direct?: boolean;
   inline?: boolean;
+  composer?: boolean;
+  draft?: boolean;
+  pending?: { prompt: string; status: string; taskId?: string };
   expanded?: { turn: number; part: number };
   notice?: string;
 }
@@ -119,14 +122,49 @@ function fullText(part: Passage[]): object[] {
   return elements.length ? elements : [label('本轮暂无可显示的对话文字。')];
 }
 
+// Feishu submits the prompt in action.form_value. Only the revision goes in
+// the button name, so repeated submissions can be distinguished on one card.
+function promptForm(revision: string, draft: boolean) {
+  return {
+    tag: 'form', name: 'ask_' + revision, vertical_spacing: 'small',
+    elements: [
+      {
+        tag: 'input', name: 'codex_prompt', required: true, width: 'fill',
+        input_type: 'multiline_text', rows: 2, max_length: 1000,
+        placeholder: plain(draft ? '输入第一条消息' : '继续当前会话'),
+      },
+      {
+        tag: 'button', name: 'send_' + revision, form_action_type: 'submit',
+        text: plain('发送'), type: 'primary_filled', width: 'fill',
+      },
+    ],
+  };
+}
+
 export function historyCard(data: HistoryCardData): object {
   const { page, pageIndex, revision, expanded, preview, live } = data;
   const archived = page.status === 'archived';
+  const composer = !!data.composer && !!data.direct && !preview && !archived &&
+    !data.historyOnly && !expanded && pageIndex === 0;
+  const draft = composer && !!data.draft;
+  const pending = composer ? data.pending : undefined;
   const button = (text: string, action: string, type = 'default') => ({
     tag: 'button', text: plain(text), type, width: 'fill',
     behaviors: [{ type: 'callback', value: { cmd: 'history.nav', arg: revision + ' ' + action } }],
   });
   const elements: object[] = [];
+  // Long cards can be folded by the client. Keep the input and task state
+  // above the transcript so both stay accessible on a phone.
+  if (pending) {
+    elements.push(roleLabel('user'), bodyText(line(pending.prompt, 88)),
+      roleLabel('assistant'), bodyText(line(pending.status, 240) || '等待执行…'));
+    if (pending.taskId) elements.push({
+      tag: 'button', text: plain('停止任务'), type: 'danger', width: 'fill',
+      behaviors: [{ type: 'callback', value: { cmd: 'task.stop', arg: pending.taskId } }],
+    });
+  } else if (composer) {
+    elements.push(label('在卡片内发送，私聊中不会新增独立消息。'), promptForm(revision, draft));
+  }
   const navigation: object[] = [];
   let position = pageIndex ? `第 ${pageIndex + 1} 页` : `最近 ${page.turns.length} 轮`;
   let part: Passage[] | undefined;
@@ -140,31 +178,33 @@ export function historyCard(data: HistoryCardData): object {
     navigation.push(button('返回列表', 'back'));
     if (expanded.part > 0) navigation.push(button('上一段', action(expanded.part - 1)));
     if (expanded.part + 1 < parts.length) navigation.push(button('下一段', action(expanded.part + 1), 'primary_filled'));
-  } else {
-    if (page.nextCursor) navigation.push(button('更早对话', 'older', 'primary_filled'));
+  } else if (!draft && !pending) {
+    if (page.nextCursor) navigation.push(button('更早对话', 'older', composer ? 'default' : 'primary_filled'));
     if (pageIndex) navigation.push(button('较新对话', 'newer'), button('回到最新', 'latest'));
   }
   if (navigation.length) elements.push(row(navigation));
   const controls = [];
   if (!archived && preview && !data.historyOnly) controls.push(button('继续此会话', 'resume', 'primary'));
-  controls.push(expanded ? button('回到最新', 'latest') : button('刷新', 'refresh'));
-  if (!archived) controls.push(live ? button('暂停同步', 'stop') : button('开启同步', 'start'));
-  if (data.direct && (!expanded || data.inline)) controls.push({
+  if (!draft && !pending) {
+    controls.push(expanded ? button('回到最新', 'latest') : button('刷新', 'refresh'));
+    if (!archived) controls.push(live ? button('暂停同步', 'stop') : button('开启同步', 'start'));
+  }
+  if (data.direct && !pending && (!expanded || data.inline)) controls.push({
     tag:'button', text:plain('换会话'), type:'default', width:'fill',
     behaviors:[{type:'callback',value:{cmd:'panel.sessions',arg:revision}}],
   });
-  elements.push(row(controls));
+  if (controls.length) elements.push(row(controls));
 
   const status = archived ? '归档只读' : live ? '同步中' : '未同步';
   const order = !expanded && page.turns.length > 1 ? ' · 由新到早' : '';
-  elements.push(label(position + order + ' · ' + status + (page.status === 'active' ? ' · 执行中' : '')));
+  if (!draft) elements.push(label(position + order + ' · ' + status + (page.status === 'active' ? ' · 执行中' : '')));
   if (data.notice) elements.push(label(line(data.notice, 120), 'orange'));
 
   if (part) {
     elements.push({ tag: 'hr' }, ...fullText(part));
     if (navigation.length > 1) elements.push({ tag: 'hr' }, row(navigation));
-  } else if (!page.turns.length) {
-    elements.push(bodyText('这页暂无可显示的对话。'));
+  } else if (draft || !page.turns.length) {
+    if (!draft && !pending) elements.push(bodyText('这页暂无可显示的对话。'));
   } else {
     // Feishu folds long cards in group feeds. Show the latest exchange first,
     // retaining original indices so callbacks refer to the same server turn.
@@ -181,7 +221,7 @@ export function historyCard(data: HistoryCardData): object {
         elements.push(roleLabel(sample.role), bodyText(text || '（空）'));
         if (text !== sample.text || /`{3}|~{3}/.test(text)) expand = true;
       }
-      if (expand) elements.push(button('展开全文', `expand ${i} 0`, 'primary_text'));
+      if (expand && !pending) elements.push(button('展开全文', `expand ${i} 0`, 'primary_text'));
     }
   }
   return {

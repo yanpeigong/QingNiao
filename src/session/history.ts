@@ -1,7 +1,7 @@
 import { randomBytes, createHash } from 'node:crypto';
 import type { LarkChannel } from '@larksuiteoapi/node-sdk';
 import type { AgentAdapter } from '../agent/types';
-import { historyCard, historyPartCount } from '../card/history';
+import { historyCard, historyPartCount, type HistoryCardData } from '../card/history';
 import { checkRecipient, projectTopic } from '../private-channel';
 import { requireOwner } from '../private-test';
 import { projectDisplayName } from '../project/display';
@@ -18,10 +18,22 @@ type View = {
   page?: HistoryPage; index: number; cursors: (string | undefined)[]; expanded?: Position;
   timer?: NodeJS.Timeout; busy: boolean; delayedUntil: number; failures: number;
   fingerprint?: string; waiting?: boolean; writing?: Promise<void>;
+  version?: symbol; composer: boolean; pending?: HistoryCardData['pending'];
   previewScope?: string; nextCheck?: number; inline?: boolean;
 };
 
+// The callbacks belong to just one submission on one card. No method
+// looks up the next selected view to display a late result.
+export interface CardTurn {
+  current(): boolean;
+  ready(): Promise<boolean>;
+  bind(session: string): void;
+  progress(taskId: string, status: string): void;
+  finish(notice?: string, answer?: string): Promise<void>;
+}
+
 export interface HistoryTarget {
+  draft?: boolean;
   project: Project;
   session: string;
   title: string;
@@ -50,6 +62,21 @@ const POLL = 5_000;
 export class HistoryDesk {
   private readonly screens = new Map<string, View>();
   private closed = false;
+  private readonly writes = new Map<string, Promise<void>>();
+
+  // A disposed reader can still have an HTTP request in flight. Order edits
+  // by Feishu message, including transitions between the picker and reader.
+  async patch(id: string, card: object, current: () => boolean) {
+    const previous = this.writes.get(id);
+    const write = (async () => {
+      if (previous) await previous.catch(() => {});
+      if (current()) await this.channel.updateCard(id, card);
+    })();
+    this.writes.set(id, write);
+    try { await write; } finally {
+      if (this.writes.get(id) === write) this.writes.delete(id);
+    }
+  }
   constructor(private channel: LarkChannel) { }
 
   private current(v: View) {
@@ -66,17 +93,107 @@ export class HistoryDesk {
   }
 
   hasCard(chat: string, id: string) {
-    return [...this.screens.values()].some(v => v.dm && v.chat === chat && v.id === id && !!v.revision && this.current(v));
+    return [...this.screens.values()].some(v => v.dm && v.chat === chat && v.id === id && this.current(v));
   }
 
   // Returning from the history reader reuses the same DM card. Invalidate
   // the reader first, then let any already-issued patch finish before the
   // picker renders. Never redirect the DM to an old card's project.
-  async releaseCard(chat: string, id: string) {
+  async releaseCard(chat: string, id: string, revision: string) {
     const v = [...this.screens.values()].find(it => it.dm && it.chat === chat && it.id === id);
-    if (!v) return;
+    if (!v || !revision || v.pending || !this.current(v) || v.revision !== revision) return false;
     this.dispose(v);
     await v.writing?.catch(() => {});
+    return true;
+  }
+
+  // Reuse the active reader when the owner types 会话 / 项目 / 历史.
+  readerId(chat: string) {
+    const v = this.screens.get(chat) ?? this.screens.get(chat + '#preview');
+    return v?.dm && this.current(v) && !v.pending ? v.id : undefined;
+  }
+
+  claim(chat: string, owner: string, id: string, revision: string, prompt: string, editAfter: number): CardTurn | undefined {
+    const v = this.screens.get(chat);
+    if (!v?.dm || !v.composer || v.owner !== owner || v.chat !== chat || v.id !== id ||
+        v.preview || v.archived || v.historyOnly || !v.page || v.busy || v.writing ||
+        !revision || revision !== v.revision || v.index || v.expanded || !this.current(v)) return;
+    clearTimeout(v.timer);
+    v.busy = true;
+    v.delayedUntil = editAfter;
+    const pending: NonNullable<View['pending']> = { prompt, status: '正在准备…' };
+    v.pending = pending;
+    const current = () => v.pending === pending && this.current(v);
+    let last = 0;
+    const finish = async (notice?: string, answer?: string) => {
+      if (!current()) return;
+      try {
+        // A first turn has no durable ID until Codex emits its system event.
+        // Read once even if the owner has paused automatic refresh.
+        if (v.session && pending.taskId) {
+          const previous = v.page?.turns.at(-1);
+          try {
+            const page = await this.read(v);
+            if (!current()) return;
+            v.page = page;
+            v.fingerprint = digest(page);
+            v.cursors = [undefined];
+          } catch {
+            if (!current()) return;
+            notice ??= '暂时无法同步最新记录，可稍后点「刷新」。';
+          }
+          // The history reader can lag the final stream event. Keep the
+          // visible reply until the next changed page replaces this snapshot.
+          const tail = v.page?.turns.at(-1);
+          if (answer && v.page && (JSON.stringify(tail) === JSON.stringify(previous) ||
+              !tail?.messages.some(m => m.role === 'assistant'))) {
+            const turns = v.page.turns.slice();
+            const item = { id: 'reply-' + revision, messages: [
+              { role: 'user' as const, text: prompt }, { role: 'assistant' as const, text: answer },
+            ] };
+            if (tail && tail.id !== previous?.id && tail.messages.some(m => m.role === 'user' && m.text === prompt))
+              turns.pop();
+            // Do not grow the card past the Feishu size limit during lag.
+            if (turns.at(-1)?.id.startsWith('reply-')) turns.pop();
+            turns.push(item);
+            v.page = { ...v.page, threadId: v.session, turns, status: 'idle' };
+          }
+        }
+        if (!current()) return;
+        v.pending = undefined;
+        await this.draw(v, notice);
+      } catch {
+        if (this.current(v)) {
+          // A transient patch failure must not replay a task or leave a
+          // permanently disabled send button.
+          await this.draw(v, notice).catch(() => log.warn('history', 'reply-patch-failed'));
+        }
+      } finally {
+        v.pending = undefined;
+        v.busy = false;
+        this.schedule(v);
+      }
+    };
+    return {
+      current,
+      ready: async () => {
+        try { await this.draw(v); return current(); } catch { return false; }
+      },
+      bind: session => {
+        if (v.pending !== pending || v.session || !session) return;
+        v.session = session;
+        v.live = true;
+      },
+      progress: (taskId, status) => {
+        if (!current() || (pending.taskId && pending.taskId !== taskId)) return;
+        if (last && (Date.now() - last < 1200 || pending.status === status || v.writing)) return;
+        last = Date.now();
+        pending.taskId = taskId;
+        pending.status = status;
+        void this.draw(v).catch(() => log.warn('history', 'progress-patch-failed'));
+      },
+      finish,
+    };
   }
 
   clear(scope: string) {
@@ -144,9 +261,10 @@ export class HistoryDesk {
     const card = historyCard({
       page: v.page, project: projectDisplayName(v.project), title: v.title,
       pageIndex: v.index, expanded: v.expanded, live: v.live, revision, preview: v.preview, historyOnly: v.historyOnly, direct: v.dm, inline: v.inline,
+      composer: v.composer, draft: !v.session, pending: v.pending,
       notice: notice ?? (v.waiting ? '有新对话，点「回到最新」查看。' : undefined),
     });
-    if (v.id) await this.channel.updateCard(v.id, card);
+    if (v.id) await this.patch(v.id, card, () => this.current(v));
     else {
       const opts = v.topic ? { replyTo: v.topic.rootMessageId!, replyInThread: true } : undefined;
       const msg = await this.channel.send(v.chat, { card }, opts);
@@ -215,17 +333,21 @@ export class HistoryDesk {
     const chat = ctx.msg.chatId;
     const dm = ctx.chatMode === 'p2p';
     const preview = !!target.preview || !!target.archived || !!target.historyOnly;
-    if (!chat || !session || ctx.msg.senderId !== owner || ctx.msg.chatType !== (dm ? 'p2p' : 'group') || (dm && (topic || ctx.scope !== chat || ctx.msg.threadId)) ||
+    const draft = !!target.draft;
+    if (draft && (!dm || session || preview || !ctx.panelSource || !ctx.fromCardAction || !ctx.msg.messageId)) return false;
+    if (!chat || (!session && !draft) || ctx.msg.senderId !== owner || ctx.msg.chatType !== (dm ? 'p2p' : 'group') || (dm && (topic || ctx.scope !== chat || ctx.msg.threadId)) ||
       (!dm && !preview && !topic?.rootMessageId) || (topic && preview)) return false;
     const key = project.projectKey;
     const token = routeToken(project.cwd);
     const scope = preview ? chat + '#preview' : topic ? chat + ':' + topic.topicId : chat;
-    const valid = () => {
+    const version = dm ? workspaces.selectionVersion?.(chat) : undefined;
+    const valid = (): boolean => {
       if (requireOwner(cfg) !== owner || keyForRoute(project.cwd) !== key || routeToken(project.cwd) !== token) return false;
       const bound = bindings?.findProjectByChat(chat);
       if (dm) return !bound && workspaces.cwdFor(chat) === project.cwd &&
+        workspaces.selectionVersion?.(chat) === version &&
         (workspaces.selectedHost(chat) ?? 'local') === hostForRoute(project.cwd) &&
-        (preview || sessions.resumeFor(chat, project.cwd) === session);
+        (preview || sessions.resumeFor(chat, project.cwd) === (v.session || undefined));
       if (!bindings || !bound || bound.chatId !== chat || bound.cwd !== project.cwd || bound.projectKey !== key) return false;
       if (preview) return true;
       if (!topic || topic.createdBy !== owner || topic.chatId !== chat || topic.projectKey !== key) return false;
@@ -234,28 +356,37 @@ export class HistoryDesk {
       });
       return confirmed?.codexThreadId === session && confirmed.rootMessageId === topic.rootMessageId;
     };
-    if (!valid()) return false;
     const old = this.screens.get(scope);
-    if (old) this.dispose(old);
+    if (old?.pending && this.current(old)) return false;
     // A pinned chooser can be hundreds of messages above the input field.
     // Replace that card, so opening a thread never requires scrolling down.
-    const inline = dm && ctx.panelSource && ctx.fromCardAction && !!ctx.msg.messageId;
+    const sameReader = dm && !preview && old?.dm && old.project.cwd === project.cwd && (
+      (old.session === session && this.current(old)) ||
+      (!old.session && old.version === version && !!session)
+    ) ? old.id : undefined;
+    const inline = !!(dm && ctx.panelSource && ctx.fromCardAction && ctx.msg.messageId);
+    const composer = dm && !preview && !workspaces.isBrowsing?.(chat) &&
+      (hostForRoute(project.cwd) === 'local' || !!workspaces.remoteEnabled?.(chat, project.cwd));
     const v: View = {
       scope, chat, owner, dm, project, title: target.title, agent, session, topic, preview, historyOnly: !!target.historyOnly,
-      valid, live: !preview, archived: !!target.archived, revision: '', index: 0, cursors: [undefined],
-      inline, id: inline ? ctx.msg.messageId : undefined,
+      valid, version, composer, live: !preview && !draft, archived: !!target.archived, revision: '', index: 0, cursors: [undefined],
+      inline: inline || !!sameReader, id: inline ? ctx.msg.messageId : sameReader,
       busy: true, delayedUntil: inline ? ctx.editAfter ?? 0 : 0, failures: 0
     };
+    if (!valid() || (draft && !composer)) return false;
+    if (old) this.dispose(old);
     this.screens.set(scope, v);
     try {
-      v.page = await this.read(v);
+      v.page = draft
+        ? { threadId: '', cwd: project.cwd, turns: [], updatedAt: 0, status: 'idle' }
+        : await this.read(v);
       v.fingerprint = digest(v.page);
       const notice = v.archived ? undefined : v.historyOnly ? '仅供阅读，此服务器暂不支持发送任务。' :
-        preview ? '仅预览，未切换会话。' : dm ? '已连接，直接在下方发消息即可。' : '在本话题内回复即可继续。';
+        preview ? '仅预览，未切换会话。' : dm ? (composer ? undefined : '当前仅浏览。请重新选择会话以发送消息。') : '在本话题内回复即可继续。';
       try {
         await this.draw(v, notice);
       } catch (err) {
-        if (!inline || !this.current(v)) throw err;
+        if (!v.inline || !this.current(v)) throw err;
         // Feishu may reject edits to old cards. Fall back to the same
         // verified owner DM and bind future refreshes to the new receipt.
         v.inline = false;
@@ -295,7 +426,7 @@ export class HistoryDesk {
       (v.topic && (ctx.msg.threadId !== v.topic.topicId || (ctx.msg.rootId && ctx.msg.rootId !== v.topic.rootMessageId)))) return 'expired';
     if (v.writing) await v.writing.catch(() => { });
     if (!this.current(v) || !v.page) return 'expired';
-    if (v.busy) return 'done';
+    if (v.busy || !v.session) return 'done';
     const action = matched[2]!;
     if (v.revision !== matched[1]) return 'expired';
     if (v.preview && !v.dm) v.previewScope = ctx.scope;

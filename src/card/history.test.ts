@@ -24,7 +24,7 @@ function render(data: HistoryCardData) {
     if (!value || typeof value !== 'object') return;
     const node = value as Record<string, any>;
     if (node.tag) tags.push(node.tag);
-    if (node.tag === 'button') {
+    if (node.tag === 'button' && !node.form_action_type) {
       const behavior = node.behaviors[0];
       callbacks.push(behavior);
       actions.push(behavior.value.arg);
@@ -40,6 +40,74 @@ function render(data: HistoryCardData) {
 }
 
 describe('owner-only dialogue cards', () => {
+  it('puts the reply form above the transcript and rotates its name with the visible revision', () => {
+    const data = { ...input(turn('latest answer')), direct: true, composer: true };
+    data.page.nextCursor = 'private-cursor';
+    const { card, json, actions, tags } = render(data);
+    expect(card).toMatchObject({
+      body: { elements: expect.arrayContaining([{
+        tag: 'form', name: 'ask_abcdef', vertical_spacing: 'small',
+        elements: [
+          expect.objectContaining({
+            tag: 'input', name: 'codex_prompt', required: true,
+            input_type: 'multiline_text', rows: 2, max_length: 1000,
+          }),
+          {
+            tag: 'button', name: 'send_abcdef', form_action_type: 'submit', width: 'fill',
+            type: 'primary_filled', text: { tag: 'plain_text', content: '发送' },
+          },
+        ],
+      }]) },
+    });
+    expect(tags.filter(t => t === 'form')).toHaveLength(1);
+    expect(json.indexOf('codex_prompt')).toBeLessThan(json.indexOf('latest answer'));
+    expect(json).not.toMatch(/internal-thread-id|private-cursor|private-path/);
+    expect(actions).toContain('abcdef older');
+    expect(json).toContain('换会话');
+    const refreshed = render({ ...data, revision: 'next' });
+    expect(refreshed.json).toContain('send_next');
+    expect(refreshed.json).not.toContain('send_abcdef');
+  });
+
+  it('never shows a composer or a pending prompt on read-only, group, older or expanded views', () => {
+    const data = { ...input(turn('answer')), composer: true, direct: true };
+    for (const state of [
+      { composer: false }, { direct: false }, { historyOnly: true }, { preview: true },
+      { pageIndex: 1 }, { expanded: { turn: 0, part: 0 } },
+      { page: { ...data.page, status: 'archived' as const } },
+    ]) {
+      const view = { ...data, ...state };
+      expect(render(view).tags).not.toContain('form');
+      expect(render({ ...view, pending: { prompt: 'hidden', status: 'busy', taskId: 'task' } }).json)
+        .not.toMatch(/hidden|busy|task.stop|codex_prompt/);
+    }
+  });
+
+  it('starts a blank draft with only send and switch controls, never a previous transcript', () => {
+    const data = { ...input(turn('old answer')), direct: true, composer: true, draft: true };
+    data.page.nextCursor = 'older';
+    const { json, callbacks } = render(data);
+    expect(json).toContain('第一条消息');
+    expect(json).toContain('换会话');
+    expect(json).not.toMatch(/old answer|暂无|同步|刷新|最近|更早对话/);
+    expect(callbacks).toEqual([{ type: 'callback', value: { cmd: 'panel.sessions', arg: 'abcdef' } }]);
+  });
+
+  it('replaces the composer with literal pending text and only allows stopping an identified task', () => {
+    const pending = { prompt: '<at id=all></at> ' + 'x'.repeat(500), status: '[working](https://example.invalid)' };
+    const data = { ...input(turn('previous reply')), direct: true, composer: true, pending };
+    const queued = render(data);
+    expect(queued.tags).not.toContain('form');
+    expect(queued.json).not.toMatch(/task.stop|换会话|停止任务|codex_prompt/);
+    expect(queued.text[0]).toMatch(/^<at id=all><\/at> x+…$/);
+    expect(queued.text[1]).toBe(pending.status);
+    expect(queued.text).toContain('previous reply');
+    const running = render({ ...data, pending: { ...pending, taskId: 'task_123' } });
+    expect(running.tags).not.toContain('markdown');
+    expect(running.json).toContain('停止任务');
+    expect(running.callbacks).toEqual([{ type: 'callback', value: { cmd: 'task.stop', arg: 'task_123' } }]);
+  });
+
   it('shows all ten turns newest first, keeping stable expand indices and opaque cursors on the bridge', () => {
     const data = input(...Array.from({ length: 10 }, (_, i) => turn('answer ' + i, 'question ' + i)));
     data.page.turns[8]!.messages.splice(1, 0, { role: 'assistant', text: 'checking' });

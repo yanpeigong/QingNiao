@@ -5,6 +5,8 @@ export interface Project {
   kind?: 'local' | 'feishu-assistant';
   hostId?: string;
   hostDisplayName?: string;
+  /** Listed by the desktop but not yet approved for history or execution. */
+  pending?: boolean;
   chatId?: string;
   /** Root Feishu message used as the single project-group workbench. */
   homeMessageId?: string;

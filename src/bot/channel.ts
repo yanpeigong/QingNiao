@@ -70,7 +70,7 @@ import { isThreadScoped } from './scope';
 import { SessionSyncManager } from '../session/sync';
 import { bindNativeTopicSession } from '../project/topic-session';
 import { fetchFeishuTopicTitle } from '../project/topic-title-sync';
-import { PROJECT_ROOTS, requireOwner, requireTestRoot } from '../private-test';
+import { requireOwner, requireTestRoot } from '../private-test';
 import { threadTitleFromText } from './thread-title';
 
 const DEBOUNCE_MS = 600;
@@ -774,7 +774,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       pending.push(scope, msg);
       return;
     }
-    if (!executionProject && msg.chatType==='p2p' && selected && PROJECT_ROOTS.includes(selected))
+    if (!executionProject && msg.chatType==='p2p' && selected && host==='local' && !selected.startsWith('ssh://'))
       executionProject = await projectCatalog?.get('local::'+selected);
     if (!executionProject && msg.chatType === 'p2p') {
       await channel.send(msg.chatId, { markdown: '请先发送「项目」选择主机和项目，也可以直接发送 /use 项目名。' }, { replyTo: msg.messageId });

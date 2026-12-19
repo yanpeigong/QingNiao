@@ -3,6 +3,7 @@ import { readPrivateFile } from '../private-files';
 import { PROJECT_ROOTS, requireTestRoot } from '../private-test';
 import { cachedProjects, pinnedHosts, readDesktopRegistry, type PinnedHost, type RemoteInfo } from './desktop-registry';
 import type { Project } from './types';
+import { liveAccess } from './access';
 
 export type { RemoteInfo } from './desktop-registry';
 
@@ -40,6 +41,14 @@ function install(hosts: PinnedHost[], projects: RemoteInfo[]) {
 install(pins, cachedProjects(pins, readPrivateFile('remote-projects.json')));
 
 export function refreshRemoteProjects(): boolean {
+  const access = liveAccess();
+  if (access) {
+    if (!access.refresh()) return false;
+    HOSTS = Object.freeze(['local', ...access.hosts.map(h => h.host)]);
+    ROUTES = access.list().map(p => p.cwd);
+    Object.freeze(ROUTES);
+    return true;
+  }
   if (!pins.length) return false;
   try {
     const { hosts, projects } = readDesktopRegistry(pins);
@@ -51,6 +60,8 @@ export function refreshRemoteProjects(): boolean {
 }
 
 export function routeToken(cwd: string): string {
+  const access = liveAccess();
+  if (access) return access.token(cwd);
   const index = PROJECT_ROOTS.indexOf(cwd);
   if (index !== -1) return String(index + 1);
   const token = tokens.get(cwd);
@@ -59,15 +70,29 @@ export function routeToken(cwd: string): string {
 }
 
 export function routeForToken(token: string): string | undefined {
+  const access = liveAccess();
+  if (access) return access.route(token);
   if (/^[1-9]\d*$/.test(token)) return PROJECT_ROOTS[Number(token) - 1];
   return byToken.get(token);
 }
 
 export function remoteInfo(cwd?: string) {
+  const access = liveAccess();
+  if (access) {
+    const p = cwd && access.lookup(cwd);
+    if (p && p.host !== 'local') return { host:p.host, root:p.root, label:p.name, git:p.git };
+    return;
+  }
   return cwd ? remote.get(cwd) : undefined;
 }
 
 export function hostForRoute(cwd: string): string {
+  const access = liveAccess();
+  if (access) {
+    const project = access.lookup(cwd);
+    if (!project) throw new Error('未知项目来源');
+    return project.host;
+  }
   const host = remote.get(cwd)?.host;
   if (host) return host;
   if (PROJECT_ROOTS.includes(cwd)) return 'local';
@@ -75,16 +100,26 @@ export function hostForRoute(cwd: string): string {
 }
 
 export function requireRoute(cwd?: string): string {
+  const access = liveAccess();
+  if (access && cwd) return access.require(cwd).cwd;
   return cwd && remote.has(cwd) ? cwd : requireTestRoot(cwd);
 }
 
 export function keyForRoute(cwd: string): string {
+  const access = liveAccess();
+  if (access) {
+    const p = access.lookup(cwd);
+    if (!p) throw new Error('项目已变化');
+    return p.host + '::' + p.root;
+  }
   const item = remote.get(cwd);
   if (item) return item.host + '::' + item.root;
   return 'local::' + requireTestRoot(cwd);
 }
 
 export function remoteProjects(): Project[] {
+  const access = liveAccess();
+  if (access) return access.list().filter(p => p.hostId !== 'local');
   return [...remote].map(([cwd, item]) => ({
     cwd, projectKey: keyForRoute(cwd), name: item.label,
     hostId: item.host, hostDisplayName: item.host,

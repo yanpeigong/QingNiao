@@ -1,4 +1,5 @@
 import type { HistoryPage, HistoryTurn } from '../../project/types';
+import { liveAccess } from '../../project/access';
 import { attachDesktopThread, desktopProject } from '../../project/desktop-membership';
 import { dialogue, HISTORY_PAGE_SIZE, inProgress, legacyDialogue } from './history';
 import { REMOTE_PROFILE, RemoteAccessError, type RemoteEndpoint } from './remote-endpoint';
@@ -57,12 +58,12 @@ type ListResult = { data: LocalThread[]; nextCursor?: string | null };
 const USER_SOURCES = ['cli', 'vscode', 'appServer'];
 
 function checkedCwd(value: unknown): string {
-  if (typeof value !== 'string' || !value || !PROJECT_ROOTS.includes(value)) throw new Error('项目不在本机授权范围内。');
+  if (typeof value !== 'string' || !value) throw new Error('项目不在本机授权范围内。');
   return requireTestRoot(value);
 }
 
 function availableRoots(): string[] {
-  const available = PROJECT_ROOTS.filter((root) => {
+  const available = liveAccess()?.approvedLocalRoots() ?? PROJECT_ROOTS.filter((root) => {
     try { return checkedCwd(root) === root; } catch { return false; }
   });
   if (!available.length) throw new Error('本机没有可用的授权项目。');
@@ -102,7 +103,7 @@ export class CodexAppServerClient {
   private readonly serverRequests = new Set<ServerRequestHandler>();
 
   // Only an app-server response that confirmed our policy can enable a turn.
-  private readonly ready = new Map<string, string>();
+  private readonly ready = new Map<string, {cwd: string; token?: string}>();
   private readonly fresh = new Set<string>();
 
   private readonly disconnectHandlers = new Set<() => void>();
@@ -123,6 +124,23 @@ export class CodexAppServerClient {
     if (!this.remote) return checkedCwd(value);
     if (value!==this.remote.root) throw new RemoteAccessError('远程目录不匹配。');
     return this.remote.root;
+  }
+
+  // A directory may be replaced and authorized again while a session or an
+  // approval card is still open. Never reuse the old handle for its replacement.
+  private recheck(cwd: string, token?: string) {
+    if (this.remote) return this.remote.verify();
+    const access = liveAccess();
+    if (!access) { checkedCwd(cwd); return; }
+    if (!token || access.require(cwd, token).host !== 'local')
+      throw new Error('项目授权已变化，请重新选择。');
+  }
+
+  private readyCwd(threadId: string): string {
+    const ready = this.ready.get(threadId);
+    if (!ready) throw new Error('请重新选择会话。');
+    this.recheck(ready.cwd, ready.token);
+    return ready.cwd;
   }
 
   private async checkAccount() {
@@ -198,6 +216,7 @@ export class CodexAppServerClient {
     if (!this.privateTest || !threadId || (archived && this.remote))
       throw new Error('该会话不支持历史浏览。');
     const root = this.root(cwd);
+    const token = !this.remote ? liveAccess()?.token(root) : undefined;
     this.remote?.verify();
     await this.ensureStarted();
     await this.checkAccount();
@@ -210,6 +229,7 @@ export class CodexAppServerClient {
       const seen = new Set<string>();
       nextCursor = cursor;
       do {
+        this.recheck(root, token);
         if (nextCursor !== undefined) {
           if (!nextCursor || seen.has(nextCursor)) throw new Error('历史分页位置无效。');
           seen.add(nextCursor);
@@ -240,6 +260,7 @@ export class CodexAppServerClient {
     // Recheck the owning account and directory after a potentially slow page.
     await this.checkAccount();
     const current = await this.listLocal({cwd:root,limit:1},threadId,archived);
+    this.recheck(root, token);
     if (!current.data[0] || !directHistory(current.data[0]))
       throw new Error('会话授权或目录已变化，已停止读取。');
     return {
@@ -252,6 +273,8 @@ export class CodexAppServerClient {
   private async listLocal(params: Params, onlyId?: string, archived = false): Promise<ListResult> {
     const roots = this.remote ? [this.root(params.cwd ?? this.remote.root)] :
       params.cwd === undefined ? availableRoots() : [checkedCwd(params.cwd)];
+    const access = !this.remote ? liveAccess() : undefined;
+    const tokens = access && roots.map(root => access.token(root));
     const result = await this.rpc<ListResult>('thread/list', {
       cwd: roots.length === 1 ? roots[0] : roots, archived,
       sourceKinds: USER_SOURCES, modelProviders: [], currentAccountOnly: true, useStateDbOnly: true,
@@ -260,6 +283,11 @@ export class CodexAppServerClient {
       ...(params.cursor ? { cursor: params.cursor } : {}),
       ...(params.searchTerm ? { searchTerm: params.searchTerm } : {}),
     });
+    if (access && tokens) {
+      const current = new Set(access.approvedLocalRoots());
+      if (roots.some((root, i) => !current.has(root) || access.token(root) !== tokens[i]))
+        throw new Error('项目授权已变化，请刷新会话列表。');
+    }
     const data = result.data.filter(t => (!onlyId || t.id === onlyId) && (!this.remote || !t.attachedToThreadId) && permittedThread(t, roots, archived));
     if (archived) {
       // Revoke stale in-process handles if the desktop archived a loaded thread.
@@ -279,13 +307,16 @@ export class CodexAppServerClient {
     const indexed = data[0];
     if (!indexed) throw new Error(archived ? '该项目下未找到相应归档会话。' : '会话未在已授权的本地项目中找到，可能已归档。');
     const root = this.root(indexed.cwd);
+    const token = !this.remote ? liveAccess()?.token(root) : undefined;
     const { thread } = await this.rpc<{thread: LocalThread}>('thread/read', {threadId: id, includeTurns: false});
+    this.recheck(root, token);
     if (!permittedThread(thread, [root], archived) || thread.id !== id) throw new Error('会话目录或执行环境与授权项目不符。');
     return thread;
   }
 
   private async openLocal(method: string, params: Params, cwd: string): Promise<ThreadResult> {
     this.root(cwd);
+    const token = !this.remote ? liveAccess()?.token(cwd) : undefined;
     await this.checkAccount();
     const policy = privatePolicy(cwd, this.remote);
     if (method === 'thread/resume' && typeof params.threadId === 'string') this.ready.delete(params.threadId);
@@ -299,10 +330,12 @@ export class CodexAppServerClient {
       if (native?.id !== project.nativeId || native.roots?.length !== 1 || native.roots[0]?.path !== cwd)
         throw new RemoteAccessError('Codex 项目与已授权的工作目录不一致，已停止创建会话。');
     }
+    this.recheck(cwd, token);
     const result = await this.rpc<ThreadResult>(method, {
       ...params, ...policy,
       ...(method === 'thread/start' && project?.nativeId ? {projectId:project.nativeId} : {}),
     });
+    this.recheck(cwd, token);
     const {thread} = result;
     if (!permittedThread(thread, [cwd]) || result.cwd !== cwd ||
         thread.attachedToThreadId || thread.parentThreadId || thread.status?.type === 'active' ||
@@ -333,15 +366,17 @@ export class CodexAppServerClient {
       await this.checkAccount();
       attachDesktopThread(project, thread.id);
     }
-    this.ready.set(thread.id, cwd);
+    this.ready.set(thread.id, { cwd, token });
     if (method === 'thread/start') this.fresh.add(thread.id);
     return result;
   }
 
   private async readLocal(thread: LocalThread, archived = false): Promise<{thread: LocalThread}> {
     const threadId = thread.id;
+    const token = !this.remote ? liveAccess()?.token(thread.cwd) : undefined;
     if (thread.historyMode !== 'paginated') {
       const result = await this.rpc<{thread: LocalThread}>('thread/read', {threadId, includeTurns: true});
+      this.recheck(thread.cwd, token);
       if (result.thread?.id !== threadId || !permittedThread(result.thread, [thread.cwd], archived)) throw new Error('会话项目已变更。');
       return result;
     }
@@ -354,6 +389,7 @@ export class CodexAppServerClient {
         threadId, cursor, deferImages: true, sortDirection: 'desc',
         limit: cursor ? 100 : 12, itemsView: cursor ? 'notLoaded' : 'summary',
       });
+      this.recheck(thread.cwd, token);
       if (!cursor) latest = page.data.reverse();
       count += page.data.length;
       cursor = page.nextCursor ?? undefined;
@@ -382,14 +418,19 @@ export class CodexAppServerClient {
     if (typeof p.threadId !== 'string' || !p.threadId) throw new Error('缺少 Codex 会话标识。');
     const threadId = p.threadId;
     if (method === 'thread/name/set' && this.fresh.has(threadId)) {
-      this.root(this.ready.get(threadId));
+      this.readyCwd(threadId);
       return this.rpc(method, {threadId, name: p.name});
     }
-    if (method === 'turn/start' || method === 'turn/steer' || method === 'turn/interrupt') {
-      const cwd = this.root(this.ready.get(threadId));
-      if (p.cwd !== undefined && p.cwd !== cwd) throw new Error('不能跨项目执行任务。');
-      if (method === 'turn/interrupt') return this.rpc(method, {threadId, turnId: p.turnId});
+    if (method === 'turn/interrupt') {
+      // Revocation blocks all new work, but must not strand a running turn.
+      const ready = this.ready.get(threadId);
+      if (!ready || (p.cwd !== undefined && p.cwd !== ready.cwd)) throw new Error('不能跨项目停止任务。');
+      return this.rpc(method, {threadId, turnId: p.turnId});
+    }
+    if (method === 'turn/start' || method === 'turn/steer') {
       await this.checkAccount();
+      const cwd = this.readyCwd(threadId);
+      if (p.cwd !== undefined && p.cwd !== cwd) throw new Error('不能跨项目执行任务。');
       const args = {threadId, input: p.input, additionalContext: p.additionalContext};
       if (method === 'turn/steer') return this.rpc(method, {...args, expectedTurnId: p.expectedTurnId});
       this.fresh.delete(threadId);
@@ -397,7 +438,7 @@ export class CodexAppServerClient {
     }
     if (method === 'thread/resume' && this.fresh.has(threadId)) {
       // A new, empty thread may not be in the indexed history until its first turn.
-      const cwd = this.root(this.ready.get(threadId));
+      const cwd = this.readyCwd(threadId);
       if (p.cwd !== undefined && p.cwd !== cwd) throw new Error('不能跨项目恢复会话。');
       return {thread: {id: threadId, cwd}};
     }
@@ -417,6 +458,7 @@ export class CodexAppServerClient {
       return this.openLocal(method, {threadId, excludeTurns: true}, thread.cwd);
     }
     await this.openLocal('thread/resume', {threadId, excludeTurns: true}, thread.cwd);
+    this.readyCwd(threadId);
     return this.rpc(method, method === 'review/start'
       ? {threadId, delivery: 'inline', target: {type: 'uncommittedChanges'}} : {threadId});
   }

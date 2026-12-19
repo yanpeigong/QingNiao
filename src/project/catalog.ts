@@ -1,4 +1,5 @@
-import { remoteProjects } from './routes';
+import { refreshRemoteProjects, remoteProjects } from './routes';
+import { liveAccess } from './access';
 import { isPersonal, PROJECT_LABELS, requireTestRoot } from '../private-test';
 import { realpath, stat } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
@@ -32,6 +33,11 @@ export class LocalProjectCatalog implements ProjectCatalog {
   }
 
   async list(): Promise<Project[]> {
+    const access = liveAccess();
+    if (access && isPersonal(this.cfg)) {
+      refreshRemoteProjects();
+      return access.list().sort((a,b) => a.name.localeCompare(b.name, 'zh-CN'));
+    }
     const roots = new Set(getProjectRoots(this.cfg));
     if (this.discoverRoots && !isPersonal(this.cfg)) {
       try {
@@ -62,7 +68,9 @@ export class LocalProjectCatalog implements ProjectCatalog {
         ? ensureFeishuAssistantProject(this.assistantRoot)
         : undefined;
     }
-    return (await this.list()).find((project) => project.projectKey === projectKey);
+    const projects = await this.list();
+    if (liveAccess()?.fresh === false) return;
+    return projects.find(project => project.projectKey === projectKey && !project.pending);
   }
 
   private async fromRoot(rawRoot: string): Promise<Project | undefined> {

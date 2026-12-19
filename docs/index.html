@@ -1168,7 +1168,7 @@
         <p>用手机打开飞书，私聊青鸟。选中会话后，历史、提问和答复都在这张卡片里。</p>
       </div>
       <div class="runway">
-        <article class="runway-step"><h3>选项目</h3><p>发送「项目」，选本地 Mac 或已授权的服务器，再选项目。标记为只读的服务器只能查看历史和同步进度。</p></article>
+        <article class="runway-step"><h3>选项目</h3><p>发送「项目」，选本地 Mac 或服务器，再选项目。首次使用时，核对主机和目录，点「授权此项目」。</p></article>
         <article class="runway-step"><h3>读上文</h3><p>点会话标题查看历史，点「展开全文」读长回复和代码。想从头开始，就点「新会话」。</p></article>
         <article class="runway-step"><h3>在卡片里聊</h3><p>在卡片内输入，点「发送」。进度和回复会原地更新。点「换会话」切换显示，原来的记录依然保留。</p></article>
         <article class="runway-step"><h3>处理审批</h3><p>需要确认时，青鸟会单独发来审批卡。核对主机、目录和命令后再决定是否批准。要中断任务，发送 <code>/stop</code>。</p></article>
@@ -1189,7 +1189,7 @@
     <section class="section" id="install">
       <div class="section-heading">
         <h2>在 Mac 上部署青鸟</h2>
-        <p>这是为个人使用准备的 macOS 版本。当前实现要求本机授权清单恰好包含 21 个项目目录。仓库不含私人清单和凭据，部署前请先阅读安装说明。</p>
+        <p>青鸟在 Mac 上运行，自动同步 Codex 中登记的本地和远程项目。新项目由你在飞书私聊里逐个授权。仓库不含私人清单和凭据，部署前请先阅读安装说明。</p>
       </div>
 
       <div class="agent-task">
@@ -1201,7 +1201,7 @@
           <pre id="agentPrompt">请按 QingNiao 的安装说明检查我的 Mac 并协助部署。
 https://github.com/yanpeigong/QingNiao/blob/main/AGENT_INSTALL.md
 
-先核对现有安装和本机授权清单。清单不完整时请停在配置步骤，不要自行补入目录。
+请保留原有配置，核对桌面端已登记的项目。新增项目由我在飞书里逐个授权。
 由我本人扫码确认飞书授权。不要显示或上传任何密钥、私人清单或会话。
 完成后请报告验证结果和仍需处理的事项。</pre>
           <div class="task-actions">
@@ -1217,7 +1217,7 @@ https://github.com/yanpeigong/QingNiao/blob/main/AGENT_INSTALL.md
           <h2>首次授权</h2>
           <p><code>setup</code> 会提供飞书官方确认链接和二维码，列出青鸟所需的机器人、消息、群聊和卡片权限。你检查并确认后，凭据直接进入本机加密密钥库。</p>
           <ul class="permission-list">
-            <li>准备授权清单，构建项目后运行 <code>setup</code></li>
+            <li>在 Codex 中添加项目，构建青鸟后运行 <code>setup</code></li>
             <li>你在飞书官方页面确认应用和权限</li>
             <li>管理员发布应用版本并设置可用范围</li>
             <li>启动服务，私聊青鸟验证项目列表</li>
@@ -1228,7 +1228,7 @@ https://github.com/yanpeigong/QingNiao/blob/main/AGENT_INSTALL.md
           <div class="qr-shape" aria-hidden="true"></div>
           <ol>
             <li>私聊机器人发送“项目”</li>
-            <li>选择主机和项目，点开会话</li>
+            <li>选择主机和项目，核对目录并授权后点开会话</li>
             <li>在卡片中输入消息并点「发送」</li>
           </ol>
           <a href="https://open.feishu.cn/document/mcp_open_tools/integrating-agents-with-feishu/overview" target="_blank" rel="noreferrer">查看飞书官方接入文档 ↗</a>

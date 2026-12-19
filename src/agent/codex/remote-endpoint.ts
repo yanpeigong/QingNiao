@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { readPrivateFile } from '../../private-files';
+import { liveAccess } from '../../project/access';
 import { localAccount } from '../../project/remote-sync';
 import { remoteInfo, routeToken, refreshRemoteProjects } from '../../project/routes';
 
@@ -54,6 +55,19 @@ export class RemoteEndpoint {
   readonly root:string;
   readonly token:string;
   constructor(readonly route:string) {
+    const access = liveAccess();
+    if (access) {
+      try {
+        const project = access.require(route);
+        if (project.host === 'local' || route !== 'ssh://' + project.host + project.root) throw new Error();
+        this.host = project.host;
+        this.root = project.root;
+        this.token = access.token(route);
+        return;
+      } catch {
+        throw new RemoteAccessError('该远程项目未授权或登记已变化，请从「项目」重新选择。');
+      }
+    }
     if(!refreshRemoteProjects()) throw new RemoteAccessError('无法读取 Mac 上的项目登记表，请重新发送「项目」。');
     const info=remoteInfo(route);
     if(!info || !approved.some(p=>p.host===info.host && p.root===info.root))
@@ -64,6 +78,14 @@ export class RemoteEndpoint {
   }
 
   verify() {
+    const access = liveAccess();
+    if (access) {
+      try {
+        const project = access.require(this.route, this.token);
+        if (project.host === this.host && project.root === this.root) return;
+      } catch { /* Stale tokens and unreadable registries are both unsafe. */ }
+      throw new RemoteAccessError('远程项目登记已变化，请重新选择服务器及项目。');
+    }
     if(!refreshRemoteProjects() || !remoteInfo(this.route) || routeToken(this.route)!==this.token)
       throw new RemoteAccessError('远程项目登记已变化，请重新选择服务器及项目。');
   }

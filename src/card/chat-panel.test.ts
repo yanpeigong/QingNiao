@@ -3,6 +3,7 @@ import { PROJECT_ROOTS } from '../private-test';
 import { HOSTS, remoteProjects, routeToken } from '../project/routes';
 import type { Project, SessionSummary } from '../project/types';
 import { chatPanel, type ChatPanelData } from './chat-panel';
+import { projectPanel } from './project-panel';
 
 const local: Project = { projectKey: 'local::demo', name: '示例项目', cwd: PROJECT_ROOTS[0]! };
 const remote = { ...remoteProjects()[0]!, name: local.name };
@@ -15,7 +16,7 @@ function sessions(project: Project, length: number) {
 }
 
 function render(options: Partial<ChatPanelData> = {}) {
-  const { rev, card } = chatPanel({
+  const { rev, card, grantable } = chatPanel({
     hosts: HOSTS, host: 'local', projects: [local, remote], fresh: true,
     groups: { [local.projectKey]: 'oc_private_group' }, ...options,
   });
@@ -29,16 +30,40 @@ function render(options: Partial<ChatPanelData> = {}) {
   for (const b of buttons) {
     expect(b.text.tag).toBe('plain_text');
     expect(b.behaviors).toEqual([{
-      type: 'callback', value: { cmd: expect.stringMatching(/^panel\.(chat|page|create|retry)$/),
+      type: 'callback', value: { cmd: expect.stringMatching(/^panel\.(chat|page|create|retry|grant)$/),
         arg: expect.stringMatching('^' + rev + ':'), revision: rev },
     }]);
   }
-  return { rev, card, buttons, actions, json: JSON.stringify(card),
+  return { rev, card, grantable, buttons, actions, json: JSON.stringify(card),
     host: elements.find(e => e.name === 'panel_host'),
     project: elements.find(e => e.name === 'panel_project') };
 }
 
 describe('chatPanel', () => {
+  it.each([local, remote])('presents just the reviewed project for authorization on $hostId', project => {
+    const host = project.hostId ?? 'local';
+    const root = project.cwd.replace(/^ssh:\/\/[^/]+/, '');
+    const data = { host, hosts: HOSTS, projects: [{ ...project, pending: true }], token: routeToken(project.cwd),
+      fresh: true, groups: { [project.projectKey]: 'oc_group' } };
+    const prompt = render({ ...data, sessions: sessions(project, 1) });
+    expect(prompt.project.options[0].text.content).toContain('待授权');
+    expect(prompt.grantable).toBe(true);
+    expect(prompt.card.body.elements).toContainEqual({ tag: 'div', text: { tag: 'plain_text',
+      content: '主机　' + (host === 'local' ? '本地 Mac' : host) + '\n目录　' + root } });
+    expect(prompt.buttons).toHaveLength(1);
+    expect(prompt.actions('grant')).toEqual([['授权此项目', prompt.rev + ':' + data.token]]);
+    expect(JSON.stringify(prompt.buttons)).not.toContain(root);
+    expect(prompt.json).not.toMatch(/panel\.(create|chat)|调试任务|oc_group/);
+    const stale = render({ ...data, fresh: false });
+    expect(stale.grantable).toBe(false);
+    expect(stale.actions('grant')).toHaveLength(0);
+    expect(stale.actions('retry')).toHaveLength(1);
+    expect(stale.json).not.toContain(root);
+    const group = JSON.stringify(projectPanel(data).card);
+    expect(group).toContain('panel.inspect');
+    expect(group).not.toMatch(/oc_group|open_url|panel\.(grant|preview|group|work)/);
+  });
+
   it('starts with the two scoped selectors, without group actions or stale conversations', () => {
     const { card, buttons, rev, host, project, json } = render({ sessions: sessions(local, 2) });
     expect(card).toMatchObject({

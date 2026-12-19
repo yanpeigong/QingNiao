@@ -6,6 +6,7 @@ import { checkRecipient, projectTopic } from '../private-channel';
 import { requireOwner } from '../private-test';
 import { projectDisplayName } from '../project/display';
 import { hostForRoute, keyForRoute, routeToken } from '../project/routes';
+import { liveAccess } from '../project/access';
 import type { HistoryPage, Project, TopicBinding } from '../project/types';
 import type { CommandContext } from '../commands';
 import { log } from '../core/logger';
@@ -342,6 +343,7 @@ export class HistoryDesk {
     const scope = preview ? chat + '#preview' : topic ? chat + ':' + topic.topicId : chat;
     const version = dm ? workspaces.selectionVersion?.(chat) : undefined;
     const valid = (): boolean => {
+      try { liveAccess()?.require(project.cwd, token); } catch { return false; }
       if (requireOwner(cfg) !== owner || keyForRoute(project.cwd) !== key || routeToken(project.cwd) !== token) return false;
       const bound = bindings?.findProjectByChat(chat);
       if (dm) return !bound && workspaces.cwdFor(chat) === project.cwd &&

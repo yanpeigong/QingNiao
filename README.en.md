@@ -37,6 +37,10 @@ QingNiao is a personal messenger between Feishu and Codex. It runs on your Mac a
 2. **Open a conversation.** Tap its title to read the history in the card. To start fresh, tap **新会话** (New conversation).
 3. **Reply in the card.** Type your message and tap **发送** (Send). The same card updates with your question, progress, and the reply.
 
+**For a new project**, add the local or remote folder as a project in Codex on your Mac. Choose the entry marked **待授权** (Pending) in Feishu. Check the host and full path, then tap **授权此项目** (Authorize this project). The card opens the conversation list. Only the registered owner can grant access in a direct message. Individual commands still follow the usual approval policy.
+
+Send `项目` for an immediate refresh. The open picker checks for changes about every 15 seconds for 10 minutes. Renaming the display label preserves access. Removing a project revokes access on the next sync and keeps its Codex history. Creating a folder on disk alone does not add it to the list.
+
 Tap **换会话** (Switch conversation) to replace the conversation on the card. You can return to it later. If you use Feishu’s regular message box instead, your messages and the bot’s replies stay in the chat timeline.
 
 | Action | Control |
@@ -74,7 +78,7 @@ pnpm check
 
 ### Connect for the first time
 
-This build expects **exactly 21 authorized local project directories**. Sign in to Codex in ChatGPT for macOS and prepare the private `.tools/project-roots.json` file using the [configuration guide in Chinese](AGENT_INSTALL.md). Cloning this repository grants no project access.
+Sign in to Codex in ChatGPT for macOS and follow the [configuration guide in Chinese](AGENT_INSTALL.md). A new installation can start with zero approved projects. Upgrades carry over matching grants. Adding projects requires no configuration changes or restarts.
 
 ```bash
 node dist/cli.js setup
@@ -85,7 +89,7 @@ Scan the QR code with your own Feishu account during setup. Once the bridge is o
 
 ### Remote projects
 
-Register the SSH connection and project in Codex on your Mac, then configure the [approved hosts and directories (中文)](AGENT_INSTALL.md#远程项目). QingNiao checks project discovery, history access, and task execution separately. A project marked **只读** (Read-only) lets you browse history but cannot run tasks.
+Register the [SSH connection and project (中文)](AGENT_INSTALL.md#远程项目) in Codex on your Mac and check that the matching SSH alias works. Pending projects show only project information. QingNiao connects to the server after authorization. A project marked **只读** (Read-only) lets you browse history but cannot run tasks.
 
 Use the same ChatGPT account and workspace on both hosts. QingNiao resumes the original thread ID and works directly on the server. The desktop and Feishu use separate connections. Wait for the current turn to finish before switching. If a writer lock remains, release the thread in the original client first.
 

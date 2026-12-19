@@ -3,6 +3,7 @@ import { deniedRequest, privateApproval } from './private-approval';
 import { randomUUID } from 'node:crypto';
 import type { AgentAdapter, AgentAdditionalContext, AgentApprovalDecision, AgentEvent, AgentRun, AgentRunOptions, AgentUiResponse } from '../types';
 import { log } from '../../core/logger';
+import { liveAccess } from '../../project/access';
 import { CodexAppServerClient, type JsonRpcNotification, type JsonRpcServerRequest } from './app-server';
 import type { HistoryPage, SessionActivity, SessionDetail, SessionPage, SessionSummary } from '../../project/types';
 
@@ -359,6 +360,17 @@ export class CodexAdapter implements AgentAdapter {
 
   run(opts: AgentRunOptions): AgentRun {
     const client = this.client;
+    const access = client.privateTest && !client.remote ? liveAccess() : undefined;
+    let localToken: string | undefined;
+    // Keep approval authority bound to the original run, even if a second
+    // session is opened at the same path after a desktop project change.
+    const verifyRun = () => {
+      if (client.remote) return client.remote.verify();
+      if (!access) return;
+      if (!opts.cwd || access.require(opts.cwd, localToken).host !== 'local')
+        throw new Error('请重新选择已授权的本机项目。');
+      localToken ??= access.token(opts.cwd);
+    };
     const requestTurn = this.requestTurn.bind(this);
     const queue = new AsyncQueue<AgentEvent>();
     const pendingUi = new Map<string, PendingUi>();
@@ -587,6 +599,7 @@ export class CodexAdapter implements AgentAdapter {
           return;
         }
         if (params.turnId != null && params.turnId !== turnId) return;
+        try { verifyRun(); } catch { return rejectUnsafe(message); }
         if (!supported.has(message.method) || params.turnId !== turnId ||
             [...pendingUi.values()].some(pending => pending.requestId === message.id)) return rejectUnsafe(message);
         if (message.method !== 'item/tool/requestUserInput') {
@@ -691,6 +704,7 @@ export class CodexAdapter implements AgentAdapter {
 
     const start = async (): Promise<void> => {
       try {
+        verifyRun();
         await this.client.ensureStarted();
         if (stopped) return;
         if (client.privateTest) unsubscribeDisconnect = client.onDisconnect(() => {
@@ -706,6 +720,7 @@ export class CodexAdapter implements AgentAdapter {
         if (opts.sessionId) log.info('codex', 'resolved-model', { sessionId: opts.sessionId, model: effectiveModel ?? null });
         let thread: ThreadResponse;
         if (stopped) return;
+        verifyRun();
         if (opts.sessionId) {
           try {
             thread = await client.request('thread/resume', {
@@ -729,6 +744,7 @@ export class CodexAdapter implements AgentAdapter {
           await this.setThreadName(threadId, requestedName);
         }
         if (stopped) return;
+        verifyRun();
         queue.push({ type: 'system', sessionId: threadId, cwd: opts.cwd, model: effectiveModel });
         const turn = await requestTurn<{ id?: string; turn?: { id?: string } }>('turn/start', {
           threadId,
@@ -768,10 +784,13 @@ export class CodexAdapter implements AgentAdapter {
             if (!('decision' in response) || !pending.choices.includes(response.decision)) return false;
           } else if (!('answers' in response)) return false;
         }
-        if (client.remote && !('cancelled' in response)) {
-          try {client.remote.verify();} catch {
-            pendingUi.delete(requestId);
-            queue.push({type:'error',message:'远程项目登记已变化，已拒绝本次审批。请核对任务状态。'});
+        if (client.privateTest && !('cancelled' in response)) {
+          try { verifyRun(); } catch {
+            const denial = deniedRequest(pending.method);
+            if (denial) {
+              try { client.respond(pending.requestId, denial); } catch { /* Already disconnected. */ }
+            }
+            queue.push({type:'error',message:'项目授权已变化，已拒绝本次请求。请核对任务状态。'});
             interrupt();
             finish();
             return false;
@@ -819,6 +838,7 @@ export class CodexAdapter implements AgentAdapter {
         additionalContext?: AgentAdditionalContext,
       ): Promise<boolean> {
         if (!threadId || !turnId || settled) return false;
+        verifyRun();
         if (kind === 'steer') {
           await requestTurn('turn/steer', {
             threadId,

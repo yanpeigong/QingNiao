@@ -29,7 +29,7 @@ export function projectPanel(data:PanelData) {
   const local=host==='local';
   const entries=projects.filter(p=>hostForRoute(p.cwd)===host);
   const focus=entries.find(p=>routeToken(p.cwd)===token);
-  const current=projects.find(p=>p.cwd===data.active);
+  const current=projects.find(p=>!p.pending && p.cwd===data.active);
   const controls=(cmd:string,arg?:string)=>[{type:'callback',value:{revision:rev,cmd:'panel.'+cmd,arg:rev+':'+(arg??'')}}];
   const button=(label:string,cmd:string,primary=false)=>({
     tag:'button',text:plain(label),type:primary?'primary':'default',width:'fill',
@@ -46,14 +46,16 @@ export function projectPanel(data:PanelData) {
   });
   const count=(h:string)=>projects.filter(p=>hostForRoute(p.cwd)===h).length;
   const hostItems=hosts.map(h=>[h,hostTitle(h)+'（'+count(h)+' 个项目）'] as [string,string]);
-  const projectItems=entries.map(p=>[routeToken(p.cwd),p.name+(groups[p.projectKey]?'  ·  已建群':'')] as [string,string]);
+  const projectItems=entries.map(p=>[routeToken(p.cwd),p.name+(p.pending?' · 待授权':groups[p.projectKey]?'  ·  已建群':'')] as [string,string]);
   const elements:object[]=[
     md('**选择主机**'),
     select('host','本地 Mac 或服务器',hostItems,host),
     md('**选择项目**'),
     entries.length?select('project','从 '+entries.length+' 个项目中选择',projectItems,focus?token:undefined):md('此主机尚无可用项目。'),
   ];
-  if(focus){
+  if(focus?.pending) {
+    elements.push(row(button('查看授权','inspect',true)));
+  } else if(focus){
     const chat=groups[focus.projectKey];
     const create={
       ...button('创建项目群','group'),
@@ -67,7 +69,7 @@ export function projectPanel(data:PanelData) {
     if(!local) elements.push(row(button('只读预览','preview'),button('刷新面板','refresh')));
     else elements.push(row(button('刷新面板','refresh')));
   } else {
-    const bound=entries.filter(p=>groups[p.projectKey]);
+    const bound=entries.filter(p=>!p.pending && groups[p.projectKey]);
     if(bound.length) {
       elements.push(md('**常用项目群**'));
       const buttons=bound.slice(0,4).map(p=>open(p.name,groups[p.projectKey]!));
@@ -75,7 +77,7 @@ export function projectPanel(data:PanelData) {
     }
     elements.push(row(button('刷新面板','refresh')));
   }
-  const active=current?'当前私聊 · '+hostTitle(hostForRoute(current.cwd))+' / '+safe(current.name):
+  const active=focus?.pending?'先核对目录并授权，再创建项目群。':current?'当前私聊 · '+hostTitle(hostForRoute(current.cwd))+' / '+safe(current.name):
     (focus?'点「私聊使用」选择会话，或进入独立项目群。':'选择项目后可继续会话或创建私人项目群。');
   elements.push({...md(data.note||(!data.fresh&&!local?'项目清单暂不可用，当前仅供查看。':active)),text_size:'notation'});
   return {rev,card:{

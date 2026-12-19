@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { readPrivateFile } from '../private-files';
 import { requireTestRoot } from '../private-test';
+import { liveAccess } from './access';
 import { pinnedHosts } from './desktop-registry';
 
 // Desktop groups SSH threads on the Mac, even when project/list on the
@@ -14,6 +15,8 @@ export type DesktopProject = Readonly<{
   projectId: string;
   projectKind: 'remote' | 'local';
   nativeId?: string;
+  alias?: string;
+  token?: string;
 }>;
 type Remote = {host: string; root: string};
 type Row = Record<string, unknown>;
@@ -54,11 +57,15 @@ function setting(db: DatabaseSync, key: string): unknown {
   return JSON.parse(row.value);
 }
 
-function lookup(db: DatabaseSync, cwd: string, alias?: string): DesktopProject {
+function lookup(db: DatabaseSync, cwd: string, alias?: string, expectedToken?: string): DesktopProject {
+  const route = alias === undefined ? cwd : 'ssh://' + alias + cwd;
+  const access = liveAccess();
+  const authorized = access?.require(route, expectedToken);
+  if (authorized && (authorized.host !== (alias ?? 'local') || authorized.root !== cwd)) invalid();
   let projectId: unknown;
   let hostId = 'local';
   if (alias !== undefined) {
-    const pin = pinnedHosts(readPrivateFile('remote-hosts.json')).find(p => p.host === alias);
+    const pin = authorized ?? pinnedHosts(readPrivateFile('remote-hosts.json')).find(p => p.host === alias);
     const connections = setting(db, 'codex-managed-remote-connections');
     const projects = setting(db, 'remote-projects');
     if (!pin || !Array.isArray(connections) || !Array.isArray(projects) ||
@@ -70,7 +77,7 @@ function lookup(db: DatabaseSync, cwd: string, alias?: string): DesktopProject {
     projectId = matches[0].id;
     if (projects.filter(p => isRow(p) && p.id === projectId).length !== 1) invalid();
   } else {
-    requireTestRoot(cwd);
+    if (!authorized) requireTestRoot(cwd);
     const local = setting(db, 'local-projects');
     if (!isRow(local)) invalid();
     const matches = Object.entries(local).filter(([,p]) =>
@@ -79,12 +86,14 @@ function lookup(db: DatabaseSync, cwd: string, alias?: string): DesktopProject {
     if (matches.length !== 1 || !isRow(project) || project.id !== key) invalid();
     projectId = key;
   }
-  if (!uuid(projectId)) invalid();
+  if (!uuid(projectId) || (authorized &&
+      (authorized.hostId !== hostId || authorized.projectId !== projectId))) invalid();
   const maps = setting(db, mapping);
   const map = isRow(maps) ? maps[hostId + ':' + join(homedir(), '.codex')] : undefined;
   const nativeId = isRow(map) ? map[projectId] : undefined;
   if (nativeId !== undefined && !uuid(nativeId)) invalid();
   return { cwd, projectId, hostId, projectKind: alias === undefined ? 'local' : 'remote',
+    ...(alias ? {alias} : {}), ...(access ? {token:access.token(route)} : {}),
     ...(nativeId ? {nativeId} : {}) };
 }
 
@@ -97,14 +106,13 @@ export function desktopProject(cwd: string, remote?: Remote): DesktopProject {
 // ungrouped thread, or a thread on another host. No writes to chat history.
 export function attachDesktopThread(project: DesktopProject, threadId: string): void {
   if (!uuid(threadId)) invalid();
-  const alias = project.projectKind === 'remote'
-    ? pinnedHosts(readPrivateFile('remote-hosts.json')).find(p => p.hostId === project.hostId)?.host
-    : undefined;
+  const alias = project.alias;
   if (project.projectKind === 'remote' && !alias) invalid();
   withSettings(true, db => {
-    const current = lookup(db, project.cwd, alias);
+    const current = lookup(db, project.cwd, alias, project.token);
     if (current.hostId !== project.hostId || current.projectId !== project.projectId ||
-        current.nativeId !== project.nativeId || current.projectKind !== project.projectKind) invalid();
+        current.nativeId !== project.nativeId || current.projectKind !== project.projectKind ||
+        current.token !== project.token) invalid();
     const targets = setting(db, assignments);
     const hosts = setting(db, hostIds);
     const excluded = setting(db, 'projectless-thread-ids');

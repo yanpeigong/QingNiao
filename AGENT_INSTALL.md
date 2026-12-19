@@ -1,12 +1,12 @@
 # 在 Mac 上配置 QingNiao
 
-构建和测试可以独立完成。连接飞书前，需要准备这台 Mac 自己的授权清单。已有安装请先读[更新与恢复](#更新与恢复)。
+青鸟从这台 Mac 上的 Codex 读取项目列表。第一次安装可以从零个授权开始。已有安装请先读[更新与恢复](#更新与恢复)。
 
 ## 1. 检查运行环境
 
 - 使用 Node.js 24、pnpm 10 和 Python 3。仓库的 `packageManager` 指定了 pnpm 的版本。
 - 当前版本使用 ChatGPT macOS 应用内的 Codex。请先在本机登录并确认能打开目标项目。
-- [本地授权逻辑](src/private-test.ts)固定检查下列可执行文件和 **21 个本地项目**。清单数量不符时，先停在构建和测试阶段，避免把无关目录加入授权范围。
+- [本地授权逻辑](src/private-test.ts)检查 Codex 可执行文件、唯一绑定的飞书用户和原有配置。项目数可增减。
 
 ```bash
 git clone https://github.com/yanpeigong/QingNiao.git
@@ -16,7 +16,13 @@ pnpm check
 test -x /Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex
 ```
 
-## 2. 准备私人清单
+## 2. 在 Codex 中添加项目
+
+在 Mac 的 Codex 桌面端添加本地文件夹或 SSH 项目。青鸟读取已登记的项目，不遍历磁盘。每个本地项目需要一个真实、独立的根目录。个人主目录、其上级目录、符号链接、多个根目录或重复登记的路径会被跳过。
+
+首次安装可以直接进入第 3 步。升级时请保留已有私有文件。首次成功同步时，青鸟只接收旧清单中能和当前桌面项目匹配的授权，其他项目等待本人确认。
+
+### 旧版清单
 
 在仓库根目录下创建 `.tools/`，仅允许本人访问。下列文件均为本机私有配置，Git 已忽略整个目录。
 
@@ -25,7 +31,7 @@ mkdir -p .tools
 chmod 700 .tools
 ```
 
-`.tools/project-roots.json` 是一个 JSON 对象。键为已经存在的真实绝对目录，值为飞书中的显示名称。下面的两项仅展示格式，完整清单需要 21 项。请使用实际授权的项目目录，避开根目录、个人主目录和符号链接。
+`.tools/project-roots.json` 是一个 JSON 对象。键为原先授权的真实绝对目录，值为旧版显示名称。同步后以桌面端名称为准。以下为虚构示例。
 
 ```json
 {
@@ -34,7 +40,7 @@ chmod 700 .tools
 }
 ```
 
-首次绑定后请保留目录及顺序。服务启动时会将清单与本机保存的配置逐项比对。
+首次绑定后请保留旧清单的内容及顺序。服务启动时会将清单与本机保存的配置逐项比对。此后新增、改名和移除项目都在 Codex 中操作。
 
 ## 3. 绑定飞书并启动
 
@@ -45,7 +51,15 @@ node dist/cli.js run --skip-check-lark-cli
 
 由使用者本人在飞书官方页面扫码确认。若组织要求管理员审批，请在审批完成后再测试。凭据由程序加密写入本机，终端中的二维码、确认链接和应用信息请勿转发。
 
-第二条命令在前台运行服务，跳过可选的 lark-cli 安装与绑定检查。保持进程在线。私聊机器人发 `项目`，选项目和已有会话，在**卡片内**发送 `/status` 可检查连接，不会启动任务。
+第二条命令在前台运行服务，跳过可选的 lark-cli 安装与绑定检查。保持进程在线。
+
+1. 在飞书私聊机器人发 `项目`，选择主机和项目。
+2. 对「待授权」项目核对主机及完整目录，点「授权此项目」。只有扫码本人能在当前私聊卡片中授权。授权前不能读取会话、执行任务或创建项目群。
+3. 点已有会话或「新会话」，在**卡片内**发送 `/status` 可检查连接，不会启动任务。项目授权不代替 Codex 的操作审批。
+
+服务约每 15 秒刷新一次登记，当前选择卡会自动刷新 10 分钟。再次发送 `项目` 可立即刷新。修改项目显示名称会保留授权。移除项目、替换本地目录或改变连接身份后，原授权在同步时失效。重新添加需要再次确认。此过程不会删除历史会话。
+
+授权保存在 `~/Library/Application Support/FeishuCodexPrivateTest/project-grants.json`，仅限本人读写。文件保存应用、用户和项目身份的摘要。请勿手动删除、编辑、共享或上传该文件。无法核实项目登记时，授权和执行会暂停。
 
 ## 远程项目
 
@@ -62,11 +76,11 @@ node dist/cli.js run --skip-check-lark-cli
 | 文件 | 示例内容 | 用途 |
 | --- | --- | --- |
 | `.tools/remote-hosts.json` | `[{"host":"lab","hostId":"remote-example"}]` | 将已核对的 SSH 别名绑定到桌面端连接标识 |
-| `.tools/remote-projects.json` | `[{"host":"lab","root":"/workspace/atlas","label":"Atlas","git":true}]` | 明确批准远程目录，并提供启动时的备用列表 |
+| `.tools/remote-projects.json` | `[{"host":"lab","root":"/workspace/atlas","label":"Atlas","git":true}]` | 为旧版已核对的主机和目录迁移授权 |
 
-上表为虚构值。`host` 应与桌面端连接的显示名称、SSH 别名一致，`hostId` 应取自同一条连接。程序仅读取 Mac 的 `~/.codex/.codex-global-state.sqlite` 中的项目与连接登记项来刷新列表。具体匹配规则见[桌面登记读取](src/project/desktop-registry.ts)和[远端授权校验](src/agent/codex/remote-endpoint.ts)。
+上表是旧版私有文件的虚构示例。`host` 应与桌面端连接的显示名称、SSH 别名一致，`hostId` 应取自同一条连接。新的 SSH 别名可随桌面端项目一起发现。旧版绑定的别名与连接标识发生冲突时会跳过该主机。没有匹配连接的旧记录也会跳过。具体规则见[桌面登记读取](src/project/desktop-snapshot.ts)、[项目授权](src/project/access.ts)和[远端授权校验](src/agent/codex/remote-endpoint.ts)。
 
-新发现的目录不会自动获得执行权限。调整清单后重启服务，重新选择主机、项目和会话。远程任务仅接收文本。若只读或离线，请先检查主机、账号、目录和沙箱状态。
+授权前请核对本机 SSH 别名实际指向的服务器，尤其是修改过 SSH 配置以后。远程任务仅接收文本。若只读或离线，请先检查主机、账号、目录和沙箱状态。
 
 ## 更新与恢复
 

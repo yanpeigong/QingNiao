@@ -1,5 +1,5 @@
-import { refreshRemoteProjects } from '../../project/routes';
-import { requireOwner, requireTestRoot, PROJECT_ROOTS } from '../../private-test';
+import { startProjectAccess } from '../../project/access';
+import { requireOwner, PROJECT_ROOTS } from '../../private-test';
 import dns from 'node:dns';
 import { createInterface } from 'node:readline';
 import pkg from '../../../package.json';
@@ -86,8 +86,6 @@ export async function runStart(opts: StartOptions): Promise<void> {
     throw new Error('请先运行 node dist/cli.js setup，使用本人飞书扫码绑定青鸟。');
   }
   const initialOwner = requireOwner(cfg);
-  if (!PROJECT_ROOTS.some(cwd=>{try{return requireTestRoot(cwd)===cwd}catch{return false}}))
-    throw new Error('没有可用的授权项目');
 
   await preFlightChecks({ skipCheckLarkCli: opts.skipCheckLarkCli });
 
@@ -108,7 +106,7 @@ export async function runStart(opts: StartOptions): Promise<void> {
   await sessions.load();
   const workspaces = new WorkspaceStore();
   await workspaces.load();
-  refreshRemoteProjects();
+  const access = startProjectAccess(initialOwner, cfg.accounts.app.id, PROJECT_ROOTS);
   const projectCatalog = new LocalProjectCatalog(
     cfg,
     'local',
@@ -116,7 +114,17 @@ export async function runStart(opts: StartOptions): Promise<void> {
   );
   const projectBindings = new JsonProjectBindingStore();
   await projectBindings.load();
-  projectBindings.registerProjects?.(await projectCatalog.list());
+  const syncBindings = async () => {
+    const projects = await projectCatalog.list();
+    if (!access.fresh) return;
+    const changed = projects.filter(p => {
+      if (p.pending) return false;
+      const old = projectBindings.projectFor(p.projectKey);
+      return !old || old.name !== p.name || old.cwd !== p.cwd || old.hostId !== p.hostId;
+    });
+    if (changed.length) projectBindings.registerProjects(changed);
+  };
+  await syncBindings();
   const taskStore = new JsonTaskStore();
   await taskStore.load();
   taskStore.markInFlightStale();
@@ -228,6 +236,9 @@ export async function runStart(opts: StartOptions): Promise<void> {
   };
 
   bridge = await startChannel({ cfg, agent, sessions, workspaces, controls, projectCatalog, projectBindings, taskStore });
+  // Keep labels current for existing group bindings and invalidate removed
+  // projects even when no picker is on screen. Never delete old topic links.
+  setInterval(() => { void syncBindings().catch(() => log.warn('project','sync-failed')); }, 15_000).unref();
 
   // Backfill the bot's display name into the registry once WS handshake is
   // done — future starts conflicting on this app can show it in the prompt

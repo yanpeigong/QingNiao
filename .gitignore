@@ -40,6 +40,7 @@ config.json.*
 tasks.json
 owner-dm.json
 project-roots.json
+project-grants.json
 remote-hosts.json
 remote-projects.json
 remote-titles.json

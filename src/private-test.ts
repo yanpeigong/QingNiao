@@ -3,13 +3,14 @@ import type { LarkChannel } from '@larksuiteoapi/node-sdk';
 import type { AppConfig, AppPreferences } from './config/schema';
 import { isAbsolute, normalize, parse } from 'node:path';
 import { readPrivateFile } from './private-files';
+import { liveAccess } from './project/access';
 
-// Read once at startup. Missing or malformed manifests cannot grant any access.
+// Legacy installation seeds. New projects never modify the original config.
 function localProjects(): Record<string, string> {
   const manifest = readPrivateFile<Record<string, unknown>>('project-roots.json');
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return {};
   const entries = Object.entries(manifest);
-  if (entries.length !== 21 || entries.some(([root, label]) =>
+  if (entries.some(([root, label]) =>
     !isAbsolute(root) || normalize(root) !== root || parse(root).root === root ||
     /[\0\r\n]/.test(root) || typeof label !== 'string' || !label.trim())) return {};
   return manifest as Record<string, string>;
@@ -22,7 +23,6 @@ export const localBinary = '/Applications/ChatGPT.app/Contents/Resources/codex-c
 
 export function personalPreferences(owner: string): AppPreferences {
   if (!/^ou_[a-zA-Z0-9_-]+$/.test(owner)) throw new Error('未取得扫码人身份，停止配置。');
-  if (PROJECT_ROOTS.length !== 21) throw new Error('私人版项目清单缺失或无效，停止配置。');
   return { agentBackend:'codex', codexAppServerBinary:localBinary,
     enableFeishuAssistantProject:false, enforceProjectRootSandbox:true,
     projectRoots:[...PROJECT_ROOTS], maxConcurrentRuns:1,
@@ -39,13 +39,15 @@ export function requireOwner(cfg: AppConfig) {
   if (!owner || !/^ou_[a-zA-Z0-9_-]+$/.test(owner) || a?.admins?.length !== 1 ||
       a.allowedUsers?.length !== 1 || a.allowedUsers[0] !== owner ||
       p?.agentBackend !== 'codex' || p.enableFeishuAssistantProject !== false ||
-      p.codexAppServerBinary !== localBinary || PROJECT_ROOTS.length !== 21 ||
+      p.codexAppServerBinary !== localBinary || !Array.isArray(p.projectRoots) ||
       p.projectRoots?.length !== PROJECT_ROOTS.length || p.projectRoots.some((root,i)=>root!==PROJECT_ROOTS[i]) ||
       p.enforceProjectRootSandbox !== true) throw new Error('私人版配置不完整，拒绝启动。');
   return owner;
 }
 export function requireTestRoot(cwd?: string) {
-  if (!cwd || !PROJECT_ROOTS.includes(cwd) || realpathSync(cwd) !== cwd || !statSync(cwd).isDirectory())
+  const access = liveAccess();
+  if (!cwd || (access ? access.require(cwd).host !== 'local' : !PROJECT_ROOTS.includes(cwd)) ||
+      realpathSync(cwd) !== cwd || !statSync(cwd).isDirectory())
     throw new Error('目录不在已授权的本机项目内或目录已变更');
   return cwd;
 }

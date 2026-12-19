@@ -82,6 +82,8 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
     }
   }
   if (!payload) return;
+  if (payload.cmd === 'panel.grant' && (tag !== 'button' || typeof payload.arg !== 'string' ||
+      typeof payload.revision !== 'string' || !payload.arg.startsWith(payload.revision + ':'))) return;
 
   const operatorId = deps.evt.operator.openId;
   const chatId = deps.evt.chatId;

@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { posix } from 'node:path';
 import { hostForRoute, routeToken } from '../project/routes';
 import type { SessionSummary } from '../project/types';
 import type { PanelData } from './project-panel';
@@ -43,6 +44,17 @@ function row(...buttons: object[]) {
   };
 }
 
+// Never shorten a directory or interpret it as Markdown on an access prompt.
+// The callback carries only a route token, never a path supplied by the card.
+function grantLocation(cwd: string, host: string): string | undefined {
+  const prefix = host === 'local' ? '' : 'ssh://' + host;
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(host) || !cwd.startsWith(prefix + '/')) return;
+  const path = cwd.slice(prefix.length);
+  if (path.length > 1000 || path.endsWith('/') || posix.normalize(path) !== path ||
+      /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|\s$/u.test(path)) return;
+  return '主机　' + hostTitle(host) + '\n目录　' + path;
+}
+
 export function chatPanel(data: ChatPanelData) {
   const rev = randomBytes(5).toString('hex');
   const { hosts, projects, sessions = [] } = data;
@@ -65,9 +77,10 @@ export function chatPanel(data: ChatPanelData) {
     const count = projects.filter(p => hostForRoute(p.cwd) === h).length;
     return [h, `${hostTitle(h)}（${count} 个项目）`];
   });
-  const projectItems = entries.map<[string, string]>((p, index) => [
-    routeToken(p.cwd), displayText(p.name, [p.projectKey, p.cwd]) || `项目 ${index + 1}`,
-  ]);
+  const projectItems = entries.map<[string, string]>((p, index) => {
+    const name = displayText(p.name, [p.projectKey, p.cwd]) || `项目 ${index + 1}`;
+    return [routeToken(p.cwd), p.pending ? name + ' · 待授权' : name];
+  });
   const elements: object[] = [
     { tag: 'markdown', content: '**选择主机**' },
     select('host', '本地 Mac 或服务器', hostItems, host),
@@ -79,13 +92,24 @@ export function chatPanel(data: ChatPanelData) {
   if (note) elements.push(caption(note));
 
   let title = 'Codex 项目面板';
+  let grantable = false;
   if (focus) {
     const token = routeToken(focus.cwd);
     title = hostTitle(host) + ' · ' + projectItems[entries.indexOf(focus)]![1];
     const readOnly = data.historyOnly || (host !== 'local' && !data.fresh);
     const retry = button('刷新', 'retry', token);
     // Never display a stale session while a new selection is resolving.
-    if (data.loading || data.unavailable || sessions.some(session => session.cwd !== focus.cwd)) {
+    if (focus.pending) {
+      const location = grantLocation(focus.cwd, host);
+      if (data.fresh && location) {
+        grantable = true;
+        elements.push({ tag: 'div', text: plain(location) },
+          caption('授权后，青鸟可在此项目查看会话、继续聊天和执行任务。命令审批保持不变。'),
+          button('授权此项目', 'grant', token, 'primary_filled'));
+      } else {
+        elements.push(caption('暂时无法核对完整目录，请检查 Mac 上的项目登记后刷新。'), retry);
+      }
+    } else if (data.loading || data.unavailable || sessions.some(session => session.cwd !== focus.cwd)) {
       elements.push(caption(data.loading ? '正在加载会话…' : '暂时无法读取会话。'), retry);
     } else {
       const pages = Math.max(1, Math.ceil(sessions.length / pageSize));
@@ -110,7 +134,7 @@ export function chatPanel(data: ChatPanelData) {
       if (navigation.length) elements.push(row(...navigation));
     }
   }
-  return { rev, card: {
+  return { rev, grantable, card: {
     schema: '2.0',
     config: {
       update_multi: true, width_mode: 'default', enable_forward: false,

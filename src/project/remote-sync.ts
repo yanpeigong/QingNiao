@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { writeAtomicFile } from '../config/atomic-file';
 import { privatePath, readPrivateFile } from '../private-files';
 import { remoteInfo, routeToken } from './routes';
+import { liveAccess } from './access';
 
 export type Titles = { asOf:string; items:string[]; more:boolean };
 export type RemoteResult = { status:'live'|'offline'|'unavailable'; titles?:Titles };
@@ -100,18 +101,25 @@ export function syncTitles(cwd:string,fetch:FetchTitles=fetchRemoteTitles):Promi
   const info=remoteInfo(cwd);
   if(!info) return Promise.resolve({status:'unavailable'});
   const token=routeToken(cwd);
+  const authorized = () => {
+    try {
+      liveAccess()?.require(cwd,token);
+      return !!remoteInfo(cwd) && routeToken(cwd) === token;
+    } catch { return false; }
+  };
+  if(!authorized()) return Promise.resolve({status:'unavailable'});
   const existing=pending.get(token);
   if(existing) return existing;
   const file='remote-cache-'+token+'.json';
   const request=(async ():Promise<RemoteResult>=>{
     try {
       const result=await fetch(info.host,info.root);
-      if(!remoteInfo(cwd)||routeToken(cwd)!==token) return {status:'unavailable'};
+      if(!authorized()) return {status:'unavailable'};
       const titles={...result,asOf:new Date().toISOString()};
       await writeAtomicFile(privatePath(file),JSON.stringify(titles)).catch(()=>undefined);
       return {status:'live',titles};
     } catch(error) {
-      return error instanceof Offline ? {status:'offline',titles:lastGood(file)} : {status:'unavailable'};
+      return error instanceof Offline && authorized() ? {status:'offline',titles:lastGood(file)} : {status:'unavailable'};
     }
   })().finally(()=>pending.delete(token));
   pending.set(token,request);

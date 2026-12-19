@@ -1,6 +1,6 @@
 import type { RemoteEndpoint } from './remote-endpoint';
 import { randomUUID } from 'node:crypto';
-import type { AgentAdapter, AgentAdditionalContext, AgentEvent, AgentRun, AgentRunOptions, AgentUiResponse } from '../types';
+import type { AgentAdapter, AgentAdditionalContext, AgentApprovalDecision, AgentEvent, AgentRun, AgentRunOptions, AgentUiResponse } from '../types';
 import { log } from '../../core/logger';
 import { CodexAppServerClient, type JsonRpcNotification, type JsonRpcServerRequest } from './app-server';
 import type { HistoryPage, SessionActivity, SessionDetail, SessionPage, SessionSummary } from '../../project/types';
@@ -42,7 +42,7 @@ interface PendingUi {
   method: string;
   questionIds?: string[];
   requestedPermissions?: Record<string, unknown>;
-  choices?: import('../types').AgentApprovalDecision[];
+  choices?: AgentApprovalDecision[];
 }
 
 export interface CodexAdapterOptions {
@@ -605,7 +605,7 @@ export class CodexAdapter implements AgentAdapter {
         return;
       }
       const available = Array.isArray(params.availableDecisions)
-        ? params.availableDecisions.filter((decision): decision is import('../types').AgentApprovalDecision =>
+        ? params.availableDecisions.filter((decision): decision is AgentApprovalDecision =>
             decision === 'accept'
             || decision === 'acceptForSession'
             || decision === 'decline'
@@ -614,7 +614,7 @@ export class CodexAdapter implements AgentAdapter {
               'acceptWithExecpolicyAmendment' in decision || 'applyNetworkPolicyAmendment' in decision
             )))
         : [];
-      const defaults: import('../types').AgentApprovalDecision[] = ['accept', 'acceptForSession', 'decline', 'cancel'];
+      const defaults: AgentApprovalDecision[] = ['accept', 'acceptForSession', 'decline', 'cancel'];
       const choices = available.length > 0 ? available : defaults;
       // Never offer permanent rule amendments or session-wide grants over chat.
       const decisions = client.privateTest

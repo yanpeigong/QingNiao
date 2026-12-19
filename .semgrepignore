@@ -1,0 +1,5 @@
+# Replace Semgrep's default test exclusions so test/setup.ts is scanned too.
+.tools/
+node_modules/
+dist/
+coverage/

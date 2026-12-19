@@ -99,7 +99,7 @@ function decrypt(key: Buffer, env: Envelope): string {
   const tag = Buffer.from(env.tag, 'base64');
   if (iv.length !== IV_LEN) throw new Error('invalid IV length');
   if (tag.length !== TAG_LEN) throw new Error('invalid auth tag length');
-  const decipher = createDecipheriv('aes-256-gcm', key, iv);
+  const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_LEN });
   decipher.setAuthTag(tag);
   const dec = Buffer.concat([decipher.update(data), decipher.final()]);
   return dec.toString('utf8');

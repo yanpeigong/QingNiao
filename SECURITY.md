@@ -2,6 +2,10 @@
 
 QingNiao connects a Feishu account to Codex on a Mac and, optionally, to SSH hosts. The bridge opens an outbound connection to Feishu. Anyone controlling the registered account could issue tasks within the approved projects.
 
+## Automated checks
+
+Semgrep Community Edition scans the checkout on the GitHub Actions runner on pushes and pull requests to `main`, weekly, and on manual runs. It fetches the public `p/ci`, `p/typescript` and `p/nodejs` rules with telemetry disabled. Findings and scan errors fail the job. Review the private Actions log for details. The separate Quality job checks types, tests, builds and dependency advisories.
+
 ## Reporting a vulnerability
 
 Contact the repository owner privately. Include the affected commit, operating system, Node.js version, and the smallest steps needed to reproduce the problem. Redact credentials, identifiers, conversation text, and private paths. Keep vulnerability details out of public issues and pull requests.

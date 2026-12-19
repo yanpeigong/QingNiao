@@ -1,4 +1,5 @@
 import {isPersonal,requireOwner} from '../private-test';
+import { checkRecipient, matchesPrivateProject, projectTopic, resolveProjectThread } from '../private-channel';
 import type { CardActionEvent, LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk';
 import type { AgentAdapter } from '../agent/types';
 import type { ActiveRuns } from '../bot/active-runs';
@@ -32,6 +33,20 @@ import { lookupMessageThreadId } from '../bot/thread';
  */
 const AGENT_CALLBACK_MARKER = '__codex_cb';
 
+// Codex can reuse request ids across independent app-server processes.
+// A live approval belongs to a specific outgoing Feishu card and task.
+type UiTarget = {taskId:string; requestId:string; scope:string};
+const uiTargets = new WeakMap<LarkChannel,Map<string,UiTarget>>();
+export function setUiTarget(channel:LarkChannel, messageId:string, target?:UiTarget) {
+  let cards = uiTargets.get(channel);
+  if (!target) {
+    cards?.delete(messageId);
+    return;
+  }
+  if (!cards) uiTargets.set(channel, cards = new Map());
+  cards.set(messageId,target);
+}
+
 export interface CardDispatchDeps {
   channel: LarkChannel;
   evt: CardActionEvent;
@@ -49,13 +64,21 @@ export interface CardDispatchDeps {
 }
 
 export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
-  const value = deps.evt.action.value;
-  if (!value || typeof value !== 'object') return;
-  const payload = value as Record<string, unknown>;
+  const {value, tag, name, option} = deps.evt.action;
+  let payload = value && typeof value === 'object' ? value as Record<string, unknown> : undefined;
+  if (tag === 'select_static') {
+    const selector = name === 'panel_host' ? 'panel.host' : name === 'panel_project' ? 'panel.project' : undefined;
+    const cmd = payload?.cmd ?? selector;
+    if (cmd === 'panel.host' || cmd === 'panel.project') {
+      if (!option || typeof option !== 'string' || (selector && selector !== cmd)) return;
+      payload = {...payload, cmd, arg:option};
+    }
+  }
+  if (!payload) return;
 
   const operatorId = deps.evt.operator.openId;
   const chatId = deps.evt.chatId;
-  if(isPersonal(deps.controls.cfg) && (operatorId!==requireOwner(deps.controls.cfg) || AGENT_CALLBACK_MARKER in payload)) return;
+  if(isPersonal(deps.controls.cfg) && (operatorId!==requireOwner(deps.controls.cfg) || payload.cmd === 'stop' || AGENT_CALLBACK_MARKER in payload)) return;
 
   // CardKit 2.0 form submits drop user-input values from action.value; they
   // arrive on raw.action.form_value. The SDK forwards the raw event when
@@ -70,7 +93,9 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
   // session — look up the carrier message (the card lives on it) once.
   // Done before the access check so we know the chat mode (p2p vs group)
   // and can skip the chat allowlist for DMs.
-  const { scope, threadId, mode } = await resolveScope(deps);
+  const resolved = await resolveScope(deps);
+  if (!resolved) return;
+  const { scope, threadId, mode, rootId } = resolved;
 
   // Access control. Operator must be on the same allowlists as message
   // senders. Silent drop — sending a denial card to an unauthorized user
@@ -99,8 +124,23 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
     return;
   }
 
+  if (isPersonal(deps.controls.cfg) && (isOmpUiPayload(payload) || payload.cmd === 'task.stop')) {
+    const task = deps.taskStore?.latestForScope(scope);
+    if (!task || !deps.activeRuns.has(scope) || task.createdBy !== operatorId ||
+        task.chatId !== chatId || task.scope !== scope || task.topicId !== threadId) return;
+    if (project && (task.projectKey !== project.projectKey || task.cwd !== project.cwd ||
+        (task.codexThreadId && task.codexThreadId !== resolved.session))) return;
+    if (payload.cmd === 'task.stop' && payload.arg !== task.taskId) return;
+    if (isOmpUiPayload(payload)) {
+      if (!project && (deps.workspaces.cwdFor(scope) !== task.cwd ||
+          (task.codexThreadId && deps.sessions.resumeFor(scope,task.cwd) !== task.codexThreadId))) return;
+      const target = uiTargets.get(deps.channel)?.get(deps.evt.messageId);
+      if (!target || payload.scope !== scope || target.scope !== scope || target.taskId !== task.taskId ||
+          target.requestId !== ompUiRequestId(payload)) return;
+      setUiTarget(deps.channel,deps.evt.messageId);
+    }
+  }
   if (isOmpUiPayload(payload)) {
-    if (isPersonal(deps.controls.cfg) && payload.scope!==scope) return;
     await respondToOmpUi(deps, payload, formValue, scope);
     return;
   }
@@ -120,7 +160,7 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
 
   const ctx: CommandContext = {
     channel: deps.channel,
-    msg: {...makeFakeMsg(deps.evt, threadId),chatType:mode==='p2p'?'p2p':'group'},
+    msg: {...makeFakeMsg(deps.evt, threadId),rootId,chatType:mode==='p2p'?'p2p':'group'},
     scope,
     chatMode: mode,
     sessions: deps.sessions,
@@ -130,6 +170,8 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
     controls: deps.controls,
     formValue,
     fromCardAction: true,
+    cardRoute: typeof payload.route === 'string' ? payload.route : undefined,
+    editAfter: deps.evt.raw && mode === 'p2p' ? Date.now() + 550 : undefined,
     projectCatalog: deps.projectCatalog,
     projectBindings: deps.projectBindings,
     sessionSync: deps.sessionSync,
@@ -137,12 +179,12 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
     pending: deps.pending,
   };
 
-  const [name, ...rest] = cmd.split('.');
+  const [command, ...rest] = cmd.split('.');
   const sub = rest.join(' ');
-  const args = composeArgs(sub, payload);
+  const args = cmd === 'session' && payload.arg === 'new' ? 'new' : composeArgs(sub, payload);
 
   try {
-    const ok = await runCommandHandler(name ?? '', args, ctx);
+    const ok = await runCommandHandler(command ?? '', args, ctx);
     if (!ok) log.warn('cardAction', 'unknown', { cmd });
   } catch (err) {
     log.fail('cardAction', err, { cmd });
@@ -151,10 +193,24 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
 
 async function resolveScope(
   deps: CardDispatchDeps,
-): Promise<{ scope: string; threadId: string | undefined; mode: 'p2p' | 'group' | 'topic' }> {
-  const chatId = deps.evt.chatId;
+): Promise<{ scope: string; threadId: string | undefined; rootId?:string; session?:string; mode: 'p2p' | 'group' | 'topic' } | undefined> {
+  const {chatId, messageId} = deps.evt;
   const mode = await deps.chatModeCache.resolve(deps.channel, chatId);
-  const projectChat = Boolean(deps.projectBindings?.findProjectByChat(chatId));
+  const project = deps.projectBindings?.findProjectByChat(chatId);
+  if (isPersonal(deps.controls.cfg)) {
+    if (!project || !deps.projectBindings) return mode === 'p2p' ? {scope:chatId,threadId:undefined,mode} : undefined;
+    if (mode === 'p2p') return;
+    const ids = await resolveProjectThread(deps.channel, project, deps.projectBindings, {chatId,messageId});
+    const value = deps.evt.action.value;
+    if (value && typeof value === 'object' && isOmpUiPayload(value as Record<string,unknown>))
+      await checkRecipient(deps.channel,chatId);
+    const current = deps.projectBindings.findProjectByChat(chatId);
+    if (!ids || !matchesPrivateProject(current,chatId) || project.projectKey !== current.projectKey ||
+        current.cwd !== project.cwd) return;
+    const topic = projectTopic(deps.projectBindings, current, {...ids,chatId,senderId:deps.evt.operator.openId});
+    return {scope:chatId + ':' + ids.threadId, ...ids, mode, session:topic?.codexThreadId};
+  }
+  const projectChat = Boolean(project);
   if (mode==='p2p' && !projectChat) return {scope:chatId,threadId:undefined,mode};
   // The carrier message is the reliable source of thread_id. A thread-enabled
   // private group is still returned as `group` by chat.get, so only checking

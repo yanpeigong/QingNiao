@@ -1,6 +1,10 @@
 import {expect,describe,vi,it} from 'vitest';
 import type {LarkChannel} from '@larksuiteoapi/node-sdk';
-import {PrivateChannel} from './private-channel';
+import {PrivateChannel, resolveProjectThread} from './private-channel';
+import {remoteProjects} from './project/routes';
+import type {Project} from './project/types';
+const {refresh} = vi.hoisted(()=>({refresh:vi.fn(()=>true)}));
+vi.mock('./project/routes', async original=>({...await original<object>(),refreshRemoteProjects:refresh}));
 import {assertPrivateGroup, PROJECT_ROOTS, PROJECT_LABELS, requireTestRoot, personalPreferences} from './private-test';
 import {LocalProjectCatalog} from './project/catalog';
 import type {AppConfig} from './config/schema';
@@ -8,11 +12,11 @@ import type {AppConfig} from './config/schema';
 const owner='ou_self';
 const group={chat_type:'private', chat_mode:'group', external:false, user_count:'1', bot_count:'1',
   owner_id:owner, add_member_permission:'only_owner', share_card_permission:'not_allowed',group_message_type:'thread'};
-function make() {
+function make(projectOverride?: Project) {
  const info={...group};
  const io={rawClient:{im:{v1:{chat:{get:vi.fn(async()=>({code:0,data:info}))}}}},send:vi.fn(async()=>({messageId:'om_msg'})),updateCard:vi.fn()};
  const cwd=PROJECT_ROOTS[0]!;
- const project={cwd,projectKey:'local::'+cwd};
+ const project=projectOverride??{cwd,projectKey:'local::'+cwd,chatId:'oc_g'};
  const guard=new PrivateChannel(io as unknown as LarkChannel,owner,{findProjectByChat:(chat:string)=>chat==='oc_g'?project:undefined} as any);
  return {info,io,guard};
 }
@@ -57,5 +61,56 @@ describe('private owner and project checks',()=>{
    expect(()=>requireTestRoot()).toThrow();
    expect(()=>requireTestRoot('/tmp')).toThrow();
    expect(()=>requireTestRoot(PROJECT_ROOTS[0]+'/../')).toThrow();
+ });
+});
+
+describe('project-group route and carrier verification',()=>{
+ it('checks remote host, path, live registry and privacy at every read and write',async()=>{
+   const first=remoteProjects()[0]!;
+   const project={...first,chatId:'oc_g',homeMessageId:'om_home'};
+   const {guard,io,info}=make(project);
+   const patch=vi.fn(async()=>({code:0}));
+   Object.assign(io.rawClient.im.v1,{message:{patch}});
+   const msg={chatId:'oc_g',chatType:'group',senderId:owner};
+   try {
+     expect(await guard.message({...msg,chatType:'p2p'} as any)).toBe(false);
+     expect(await guard.message(msg as any)).toBe(true);
+     await guard.channel.updateCard('om_home',{});
+     expect(patch).toHaveBeenCalledOnce();
+     await guard.channel.send('oc_g',{markdown:'demo'});
+     project.hostId='other-host';
+     expect(await guard.card(owner,'oc_g','om_home')).toBe(false);
+     await expect(guard.channel.updateCard('om_home',{})).rejects.toThrow();
+     project.hostId=first.hostId;
+     project.projectKey='local::'+first.cwd;
+     expect(await guard.message(msg as any)).toBe(false);
+     project.projectKey=first.projectKey;
+     project.cwd=first.cwd+'/../unlisted';
+     expect(await guard.message(msg as any)).toBe(false);
+     project.cwd=first.cwd;
+     refresh.mockReturnValue(false);
+     await expect(guard.channel.send('oc_g',{markdown:'private'})).rejects.toThrow();
+     expect(await guard.message(msg as any)).toBe(false);
+     refresh.mockReturnValue(true);
+     info.user_count='2';
+     await expect(guard.channel.send('oc_g',{markdown:'private'})).rejects.toThrow();
+     expect(io.send).toHaveBeenCalledOnce();
+     expect(patch).toHaveBeenCalledOnce();
+   } finally {refresh.mockReturnValue(true);}
+ });
+ it('rejects changed carrier identities and unrelated parents, retaining the id of a true new topic',async()=>{
+   const project={...remoteProjects()[0]!,chatId:'oc_g'};
+   const {guard,io}=make(project);
+   const get=vi.fn()
+    .mockResolvedValueOnce({code:0,data:{items:[{chat_id:'oc_elsewhere',thread_id:'omt_wrong'}]}})
+    .mockResolvedValueOnce({code:0,data:{items:[{message_id:'om_other',thread_id:'omt_wrong'}]}})
+    .mockRejectedValue(new Error('offline'));
+   Object.assign(io.rawClient.im.v1,{message:{get}});
+   const bindings={topicsForProject:()=>[]} as any;
+   const msg={messageId:'om_new',chatId:'oc_g'};
+   expect(await resolveProjectThread(guard.channel,project,bindings,msg)).toBeUndefined();
+   expect(await resolveProjectThread(guard.channel,project,bindings,msg)).toBeUndefined();
+   expect(await resolveProjectThread(guard.channel,project,bindings,{...msg,replyToMessageId:'om_parent'})).toBeUndefined();
+   expect(await resolveProjectThread(guard.channel,project,bindings,msg)).toMatchObject({threadId:'om_new'});
  });
 });

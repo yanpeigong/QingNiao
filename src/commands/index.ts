@@ -1,10 +1,13 @@
+import { projectPanel } from '../card/project-panel';
 import { agentForRoute } from '../agent/codex/for-route';
 import { beginLiveView, stopLiveView } from '../project/live-view';
 import { HOSTS, ROUTES, hostForRoute, keyForRoute, requireRoute, refreshRemoteProjects, routeToken, routeForToken } from '../project/routes';
 import { showRemoteProject } from '../project/remote-view';
 import { projectDisplayName, projectLocation } from '../project/display';
 import { randomBytes } from 'node:crypto';
-import { isPersonal, requireOwner, requireTestRoot, PROJECT_ROOTS, assertPrivateGroup } from '../private-test';
+import { syncTitles } from '../project/remote-sync';
+import { projectTopic } from '../private-channel';
+import { isPersonal, requireOwner, requireTestRoot, assertPrivateGroup } from '../private-test';
 import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import type { LarkChannel, NormalizedMessage } from '@larksuiteoapi/node-sdk';
@@ -115,12 +118,17 @@ export interface CommandContext {
    * text command. Determines whether to update the existing card vs send a
    * new one. */
   fromCardAction?: boolean;
+  editAfter?: number;
+  /** Project on a local DM button, and project for freshly rendered controls. */
+  cardRoute?: string;
+  localRoute?: string;
+  panelSource?: boolean;
   projectCatalog?: ProjectCatalog;
   projectBindings?: ProjectBindingStore;
   sessionSync?: SessionSyncManager;
   taskStore?: JsonTaskStore;
   pending?: PendingQueue;
-  /** Set only after validating the selected owner DM and remote project. */
+  /** Set after validating the owner's DM selection or private group binding. */
   remote?: { token: string; current: () => boolean };
 }
 
@@ -217,7 +225,7 @@ function choiceRow(choices: Choice[]): object {
 
 function pickerCard(
   title: string, intro: string, rows: { text: string; choices: Choice[] }[],
-  nav: Choice[], page: number, count: number, cmd: string, host?: string,
+  nav: Choice[], page: number, count: number, cmd: string, host?: string, topControls=false,
 ): object {
   const pages = Math.max(1, Math.ceil(count / pageSize));
   const heading = pages > 1 ? title + ' · 第 ' + (page + 1) + '/' + pages + ' 页' : title;
@@ -229,6 +237,11 @@ function pickerCard(
   const pageArg = (target: number) => host ? host + ' ' + target : String(target);
   if (page + 1 < pages) arrows.push({ label: '下一页', cmd, arg: pageArg(page + 1) });
   if (page > 0) arrows.push({ label: '上一页', cmd, arg: pageArg(page - 1) });
+  if (topControls) {
+    // Feishu collapses long cards in the group feed. Keep the actions visible.
+    card.elements.splice(1,0,choiceRow([...arrows,...nav]));
+    return card;
+  }
   if (nav.length || arrows.length) card.elements.push({ tag: 'hr' });
   if (nav.length) card.elements.push(choiceRow(nav));
   if (arrows.length) card.elements.push(choiceRow(arrows));
@@ -276,10 +289,13 @@ async function availableProjects(ctx: CommandContext): Promise<Project[]> {
 async function currentProject(ctx: CommandContext): Promise<Project | undefined> {
   const bound = ctx.projectBindings?.findProjectByChat(ctx.msg.chatId);
   const cwd = bound?.cwd ?? (isDm(ctx) ? ctx.workspaces.cwdFor(ctx.msg.chatId) : undefined);
-  if (!cwd || !ROUTES.includes(cwd) || hostForRoute(cwd) !== (bound ? 'local' : selectedHost(ctx))) return;
+  if (bound?.cwd.startsWith('ssh://') && !refreshRemoteProjects()) return;
+  const host = bound ? bound.hostId ?? 'local' : selectedHost(ctx);
+  if (!cwd || !ROUTES.includes(cwd) || hostForRoute(cwd) !== host) return;
   const key = keyForRoute(requireRoute(cwd));
   const live = await ctx.projectCatalog?.get(key);
-  if (!live || live.cwd !== cwd || live.projectKey !== key || (bound && bound.projectKey !== key)) return;
+  if (!live || live.cwd !== cwd || live.projectKey !== key || (live.hostId ?? 'local') !== host ||
+      (bound && (bound.chatId !== ctx.msg.chatId || bound.projectKey !== key))) return;
   if (!bound && (ctx.workspaces.cwdFor(ctx.scope) !== cwd || selectedHost(ctx) !== hostForRoute(cwd))) return;
   return live;
 }
@@ -300,20 +316,109 @@ async function showLiveMenu(ctx:CommandContext, render:(fresh:boolean)=>Promise<
   });
 }
 
-async function showHosts(ctx: CommandContext): Promise<void> {
-  await showLiveMenu(ctx,async fresh=>{
+interface PanelState {
+  host:string;
+  token?:string;
+  rev:string;
+}
+const panels=new WeakMap<WorkspaceStore,Map<string,PanelState>>();
+function panelIndex(ctx:CommandContext) {
+  let index=panels.get(ctx.workspaces);
+  if(!index) panels.set(ctx.workspaces,index=new Map());
+  return index;
+}
+
+// Feishu restores the card's pre-click state when the WebSocket ACK arrives.
+// Allow that ACK to finish before patching the carrier message in a DM.
+async function afterCardAck(ctx:CommandContext) {
+  const wait=(ctx.editAfter??0)-Date.now();
+  if(wait>0) await new Promise<void>(resolve=>setTimeout(resolve,wait));
+}
+
+async function showHosts(ctx:CommandContext, host=selectedHost(ctx), token?:string, edit=false, note?:string) {
+  if(!isDm(ctx)||ctx.scope!==ctx.msg.chatId||ctx.msg.senderId!==requireOwner(ctx.controls.cfg)) return;
+  const view=beginLiveView(ctx.channel);
+  const index=panelIndex(ctx);
+  const render=async()=>{
+    const fresh=refreshRemoteProjects();
     const projects=await availableProjects(ctx);
-    const counts=HOSTS.map(host=>({host,count:projects.filter(p=>hostForRoute(p.cwd)===host).length}));
-    const card=projectFeedbackCard('选择主机','请选择本地 Mac 或一台服务器，查看对应的项目。'+
-      (fresh?'':'\n暂时无法读取 Codex，显示上次登记的项目。')) as {elements:object[]};
-    for(const {host,count} of counts) {
-      card.elements.push(choiceRow([{
-        label:hostLabel(host)+'（'+count+' 个项目）',cmd:'projects.host',arg:host,
-      }]));
+    if(!HOSTS.includes(host)) host='local';
+    const groups:Record<string,string>={};
+    for(const p of projects){
+      const chat=ctx.projectBindings?.projectFor(p.projectKey)?.chatId;
+      if(chat) groups[p.projectKey]=chat;
     }
-    return {key:JSON.stringify([fresh,counts]),card};
+    const active=ctx.workspaces.cwdFor(ctx.scope);
+    const selected=projects.find(p=>p.cwd===active && hostForRoute(p.cwd)===host);
+    if(!edit && selected && token===undefined) token=routeToken(selected.cwd);
+    if(token && !projects.some(p=>hostForRoute(p.cwd)===host && routeToken(p.cwd)===token)) token=undefined;
+    const target=active && (!active.startsWith('ssh://')||ctx.workspaces.remoteEnabled(ctx.scope,active))?active:undefined;
+    const input={host,token,hosts:HOSTS,projects,groups,fresh,active:target,note};
+    return {key:JSON.stringify(input),...projectPanel(input)};
+  };
+  const first=await render();
+  if(!view.current()) return;
+  let id=edit?ctx.msg.messageId:'';
+  if(id) {
+    await afterCardAck(ctx);
+    if (!view.current()) return;
+    try {await ctx.channel.updateCard(id,first.card);}
+    catch {log.warn('private','panel-edit-fallback');id='';}
+  }
+  if(!id) {
+    const sent=await ctx.channel.send(ctx.msg.chatId,{card:first.card});
+    if(!sent.messageId) throw new Error('飞书未返回面板编号');
+    id=sent.messageId;
+  }
+  if(index.size>=32 && !index.has(id)) index.delete(index.keys().next().value!);
+  index.set(id,{host,token,rev:first.rev});
+  log.info('private','hosts-listed',{count:HOSTS.length,rows:ROUTES.filter(p=>hostForRoute(p)===host).length,selected:!!token,updated:edit&&id===ctx.msg.messageId});
+  let key=first.key;
+  view.watch(async()=>{
+    const next=await render();
+    if(!view.current()||next.key===key||!isDm(ctx)||ctx.msg.senderId!==requireOwner(ctx.controls.cfg))return;
+    await ctx.channel.updateCard(id,next.card);
+    index.set(id,{host,token,rev:next.rev});
+    key=next.key;
   });
-  log.info('private', 'hosts-listed', { count: HOSTS.length });
+}
+
+// Project selection is a local change to this one card. A later explicit
+// action is required before ordinary text can be dispatched to the target.
+async function panelAction(ctx:CommandContext,args:string) {
+  if(!ctx.fromCardAction||!isDm(ctx)||ctx.scope!==ctx.msg.chatId||
+     ctx.msg.senderId!==requireOwner(ctx.controls.cfg)||ctx.msg.threadId) return;
+  const parsed=/^(host|project|work|preview|group|refresh) ([a-f0-9]{10}):([a-zA-Z0-9._-]*)$/.exec(args);
+  const state=panelIndex(ctx).get(ctx.msg.messageId);
+  if(!parsed) return showHosts(ctx,selectedHost(ctx),undefined,true,'面板已更新，请重新选择。');
+  const cmd=parsed[1]!, rev=parsed[2]!, argument=parsed[3]!;
+  refreshRemoteProjects();
+  if(cmd==='refresh') return showHosts(ctx,state?.host??selectedHost(ctx),state?.token,true);
+  if(state && state.rev!==rev) return showHosts(ctx,state.host,state.token,true,'请确认最新选择后再操作。');
+  const cwd=routeForToken(argument);
+  const host=cmd==='host'?argument:cwd?hostForRoute(cwd):state?.host;
+  if(!host||!HOSTS.includes(host)||(cmd!=='host'&&(!cwd||(state&&state.host!==host)))) {
+    return showHosts(ctx,selectedHost(ctx),undefined,true,'此项目已变化，请重新选择。');
+  }
+  if(ctx.activeRuns.has(ctx.scope) && cmd!=='group')
+    return showHosts(ctx,state?.host??selectedHost(ctx),state?.token,true,'任务执行中，请等它结束后再切换。');
+  if(cmd==='host'||cmd==='project') {
+    if(host!==selectedHost(ctx)||ctx.workspaces.cwdFor(ctx.scope)!==cwd) {
+      clearPrivateSession(ctx);
+      ctx.workspaces.selectHost(ctx.scope,host);
+      picker(ctx).projects=undefined;
+    }
+    return showHosts(ctx,host,cmd==='project'?argument:undefined,true);
+  }
+  if(host!==selectedHost(ctx))
+    return showHosts(ctx,selectedHost(ctx),undefined,true,'主机已切换，请重新选择项目。');
+  if(!state||state.token!==argument){
+    return showHosts(ctx,host,argument,true,'请确认主机与项目后，再点一次操作按钮。');
+  }
+  const action=cmd==='group'?'open':cmd==='preview'||host==='local'?'use':'work';
+  await chooseProject({...ctx,panelSource:true},argument,action);
+  if(cmd==='group' && panelIndex(ctx).get(ctx.msg.messageId)?.rev===rev)
+    await showHosts(ctx,host,argument,true);
 }
 
 function clearPrivateSession(ctx: CommandContext): void {
@@ -360,6 +465,7 @@ async function privateProjects(ctx: CommandContext, args = ''): Promise<void> {
         choices:[
           ...(fresh ? [{label:'私聊使用',cmd:'project.work',arg:routeToken(p.cwd)}] : []),
           {label:'查看项目',cmd:'project.use',arg:routeToken(p.cwd)},
+          {label:ctx.projectBindings?.projectFor(p.projectKey)?.chatId?'打开项目群':'创建项目群',cmd:'project.open',arg:routeToken(p.cwd)},
         ],
       }));
       const intro=!fresh?'本机项目登记表暂不可用，显示上次同步的清单。':
@@ -481,12 +587,16 @@ function enableRemote(ctx: CommandContext, cwd: string): void {
 // to the selected project, including CardKit forms and progress controls.
 function scopedCard(ctx: CommandContext, card: object): object {
   const token = ctx.remote?.token;
-  if (!token) return card;
+  if (!token && !ctx.localRoute) return card;
   function visit(value: unknown) {
     if (!value || typeof value !== 'object') return;
     const button = value as Record<string, unknown>;
     if (typeof button.cmd === 'string') {
-      if (button.cmd !== 'remote.action' && /^(sessions?|new|sync|status|tasks)(\.|$)/.test(button.cmd)) {
+      if (ctx.localRoute && /^(sessions?|new|sync|status|tasks|archived)(\.|$)/.test(button.cmd)) {
+        button.route = ctx.localRoute;
+        return;
+      }
+      if (token && button.cmd !== 'remote.action' && /^(sessions?|new|sync|status|tasks)(\.|$)/.test(button.cmd)) {
         button.arg = [token, button.cmd, button.arg].filter(Boolean).join(' ');
         button.cmd = 'remote.action';
         button.revision ??= randomBytes(6).toString('hex');
@@ -516,13 +626,29 @@ async function chooseProject(ctx: CommandContext, selection: string, action: 'op
   } else if (ctx.fromCardAction) cwd = routeForToken(selection);
   if (!cwd || !ROUTES.includes(cwd) || hostForRoute(cwd) !== host || host !== selectedHost(ctx))
     return reply(ctx, '请从当前主机的项目列表中选择项目。发送「项目」可切换主机。');
-  if (action === 'open' && host !== 'local') return reply(ctx, '远程项目仅支持本人私聊。');
   if (action === 'work' && host === 'local') return reply(ctx, '此卡片已过期，请重新发送「项目」。');
   const key = keyForRoute(requireRoute(cwd));
   const project = await ctx.projectCatalog.get(key);
   if (!project || project.cwd !== cwd || project.projectKey !== key || host !== selectedHost(ctx))
     return reply(ctx, '项目已不可用，请重新发送“项目”。');
-  if (action === 'open') return privateGroup(ctx, project);
+  if (action === 'open') {
+    if ((project.hostId ?? 'local') !== host) return reply(ctx, '该项目的主机信息不匹配。');
+    if (host !== 'local') {
+      // The registry may contain additional read-only projects. Verify the
+      // execution allowlist before creating any Feishu group for this route.
+      if (!refreshRemoteProjects() || routeForToken(selection) !== cwd || hostForRoute(cwd) !== host)
+        return reply(ctx, '服务器项目已改变，请重新选择项目。');
+      try {
+        const agent = agentForRoute(ctx.agent, cwd);
+        if (!agent || agent === ctx.agent) throw new Error('未配置服务器代理');
+      } catch {
+        return reply(ctx, '这个项目尚未获准在服务器上执行任务，无法创建项目群。');
+      }
+    }
+    // Refresh the panel only once the new binding has been saved.
+    const opening = privateGroup(ctx, project);
+    return ctx.panelSource ? opening : acknowledgeCard(ctx, opening);
+  }
   if (ctx.activeRuns.has(ctx.scope)) return reply(ctx, '请先等待当前任务完成或发送 /stop，再切换项目。');
   stopLiveView(ctx.channel);
   if (ctx.workspaces.cwdFor(ctx.scope) !== cwd ||
@@ -538,7 +664,7 @@ async function chooseProject(ctx: CommandContext, selection: string, action: 'op
       enableRemote(scoped, project.cwd);
     });
   }
-  await privateSessions(ctx, project, '');
+  await privateSessions({...ctx,localRoute:routeToken(project.cwd)}, project, '');
 }
 
 async function privateGroup(ctx: CommandContext, project: Project): Promise<void> {
@@ -549,9 +675,13 @@ async function privateGroup(ctx: CommandContext, project: Project): Promise<void
   creating.add(project.projectKey);
   let step = 'create';
   try {
-    const existing = store.projectFor(project.projectKey)?.chatId;
+    const registered = store.projectFor(project.projectKey);
+    if (registered && (registered.cwd !== project.cwd || (registered.hostId ?? 'local') !== (project.hostId ?? 'local')))
+      throw new Error('项目绑定的主机或路径已改变');
+    const existing = registered?.chatId;
+    const host = hostForRoute(project.cwd);
     const chatId = existing ?? (await createBoundChat({
-      channel: ctx.channel, name: 'Codex · ' + project.name,
+      channel: ctx.channel, name: 'Codex · ' + (host === 'local' ? project.name : host + ' · ' + project.name),
       inviteOpenId: owner, threadMode: true, ownerOnly: true,
     })).chatId;
     step = 'verify';
@@ -562,19 +692,32 @@ async function privateGroup(ctx: CommandContext, project: Project): Promise<void
       await store.flush();
     }
     const bound = store.projectFor(project.projectKey);
-    if (!bound || bound.chatId !== chatId) throw new Error('项目群绑定不匹配');
+    if (!bound || bound.chatId !== chatId || bound.cwd !== project.cwd ||
+        (bound.hostId ?? 'local') !== host || store.findProjectByChat(chatId)?.projectKey !== project.projectKey)
+      throw new Error('项目群绑定不匹配');
     step = 'workbench';
-    await showProjectWorkbench(ctx.channel, store, bound);
+    await showProjectWorkbench(ctx.channel, store, bound, null);
+    await store.flush();
+    const home = store.projectFor(project.projectKey)?.homeMessageId;
+    if (!existing && home && ctx.channel.rawClient.im.v1.pin?.create) {
+      try {
+        await assertPrivateGroup(ctx.channel,chatId,owner);
+        const pin = await ctx.channel.rawClient.im.v1.pin.create({data:{message_id:home}});
+        if (pin.code !== 0) throw new Error('pin');
+      } catch { log.warn('private','workbench-pin-unavailable'); }
+    }
     log.info('private', 'group-ready', { existing: Boolean(existing) });
     await commandFeedback(ctx, '私人项目群已就绪',
       '[进入 Codex · ' + privateLabel(projectDisplayName(project)) + '](https://applink.feishu.cn/client/chat/open?openChatId=' +
-      encodeURIComponent(chatId) + ')\n在群内点「查看会话」继续历史对话，或直接新建话题。', []);
+      encodeURIComponent(chatId) + ')\n点群内「查看会话」或「新建话题」。发送「工作台」可随时打开菜单。', []);
   } catch (error) {
     const rawCode = (error as { response?: { data?: { code?: number } } })?.response?.data?.code;
     log.warn('private', 'group-unavailable', { step, code: typeof rawCode === 'number' ? rawCode : undefined });
     await commandFeedback(ctx, '项目群尚不可用',
       '创建、权限校验或工作台更新未完成。请先用私聊继续，可发送 /use ' + privateLabel(project.name) + '。',
-      [{ text: '私聊使用', value: { cmd: 'project.use', arg: String(PROJECT_ROOTS.indexOf(project.cwd) + 1) }, style: 'primary' }]);
+      [{ text: '私聊使用', value: {
+        cmd: project.cwd.startsWith('ssh://') ? 'project.work' : 'project.use', arg: routeToken(project.cwd),
+      }, style: 'primary' }]);
   } finally {
     creating.delete(project.projectKey);
   }
@@ -612,15 +755,15 @@ async function privateSessions(ctx: CommandContext, project: Project, args: stri
       { label: '查看详情', cmd: 'session.detail', arg: s.threadId }],
   }));
   const nav: Choice[] = [{ label: '刷新本页', cmd: 'sessions.refresh', arg: String(page) }, { label: '搜索会话', cmd: 'sessions.search' }];
-  if (isDm(ctx)) nav.push({ label: '新会话', cmd: 'new' });
-  if (ctx.remote) nav.push({ label: '切换主机', cmd: 'projects' });
-  const prompt = ctx.remote
+  nav.push({ label: isDm(ctx) ? '新会话' : '新建话题', cmd: 'new' });
+  if (ctx.remote && isDm(ctx)) nav.push({ label: '切换主机', cmd: 'projects' });
+  const prompt = ctx.remote && isDm(ctx)
     ? '点「继续此会话」或发 /resume 序号。点「新会话」或发 /new 后，下一条需求会在此服务器执行。'
     : isDm(ctx)
     ? '私聊已选择此项目。点「继续此会话」或发 /resume 序号。发 /new 新建会话，/archived 只读查看归档。'
-    : '点「继续此会话」恢复对话，也可以直接新建话题。';
+    : '点「继续此会话」，在对应话题内回复。列表折叠时点「展开」。';
   await sendPicker(ctx, args, pickerCard(projectDisplayName(project) + ' · ' + items.length + ' 个会话', prompt,
-    rows, nav, page, items.length, 'sessions.page'));
+    rows, nav, page, items.length, 'sessions.page', undefined, !isDm(ctx)));
   log.info('private', 'sessions-listed', { direct: isDm(ctx), count: items.length, page });
 }
 
@@ -628,9 +771,8 @@ function currentThread(ctx: CommandContext, project: Project): string | undefine
   if (isDm(ctx)) {
     return ctx.workspaces.cwdFor(ctx.scope) === project.cwd ? ctx.sessions.resumeFor(ctx.scope, project.cwd) : undefined;
   }
-  if (!ctx.msg.threadId) return;
-  const binding = ctx.projectBindings?.findTopic(ctx.msg.chatId, ctx.msg.threadId);
-  if (binding?.projectKey === project.projectKey && binding.createdBy === ctx.msg.senderId) return binding.codexThreadId;
+  if (!ctx.projectBindings) return;
+  return projectTopic(ctx.projectBindings, project, ctx.msg)?.codexThreadId;
 }
 
 async function privateSession(ctx: CommandContext, project: Project, args: string): Promise<void> {
@@ -693,11 +835,29 @@ async function privateSession(ctx: CommandContext, project: Project, args: strin
         { text: '查看会话', value: { cmd: 'sessions' } },
       ]);
   }
-  if (ctx.projectBindings?.findTopicByThread(threadId))
-    return await commandFeedback(ctx, '会话已绑定', '请在项目群原话题继续「' + name + '」。', []);
-  await assertPrivateGroup(ctx.channel, ctx.msg.chatId, requireOwner(ctx.controls.cfg));
-  await createSessionTopic(ctx, project, threadId, name);
-  log.info('private', 'topic-connected');
+  const key = project.projectKey + ':' + threadId;
+  if (creating.has(key)) return reply(ctx, '正在连接会话，请稍候。');
+  creating.add(key);
+  try {
+    await assertPrivateGroup(ctx.channel, ctx.msg.chatId, requireOwner(ctx.controls.cfg));
+    if (ctx.remote && !ctx.remote.current()) return;
+    const existing = ctx.projectBindings?.findTopicByThread(threadId, project.projectKey);
+    if (existing) {
+      if (existing.chatId !== ctx.msg.chatId || existing.createdBy !== ctx.msg.senderId)
+        return reply(ctx, '无法确认原话题的归属。');
+      if (existing.rootMessageId) {
+        await ctx.channel.send(existing.chatId, { markdown: '已定位「' + name + '」，回复本话题即可继续。' },
+          { replyTo: existing.rootMessageId, replyInThread: true });
+      }
+      return commandFeedback(ctx, '会话已绑定', '请在本群原话题继续「' + name + '」。', []);
+    }
+    if (ctx.remote && summary.status === 'active')
+      return reply(ctx, '此远程会话仍在运行。请等任务结束后再继续。');
+    await createSessionTopic(ctx, project, threadId, name);
+    log.info('private', 'topic-connected');
+  } finally {
+    creating.delete(key);
+  }
 }
 
 async function showArchive(ctx: CommandContext, project: Project, args:string): Promise<void> {
@@ -739,27 +899,28 @@ async function privateSync(ctx: CommandContext, project: Project, args: string):
     if (detail.cwd !== project.cwd || detail.threadId !== threadId || detail.status === 'archived') throw new Error('会话不匹配');
     return detail;
   };
-  let cardId = ctx.fromCardAction ? ctx.msg.messageId : undefined;
+  let cardId = ctx.fromCardAction && isDm(ctx) ? ctx.msg.messageId : undefined;
   const auto = args === 'auto';
   const update = async (detail: import('../project/types').SessionDetail) => {
     if (currentThread(ctx, project) !== threadId) throw new Error('会话已切换');
     if (!isDm(ctx)) await assertPrivateGroup(ctx.channel, ctx.msg.chatId, requireOwner(ctx.controls.cfg));
     const following = auto || sync.isRunning(ctx.scope);
     const card = sessionProgressCard(projectDisplayName(project), detail, following) as { elements: object[] };
-    if (ctx.remote) {
-      const latest = ctx.taskStore?.latestForScope(ctx.scope);
-      const buttons: Choice[] = [{ label: '刷新进度', cmd: 'sync' }];
-      if (latest && latest.chatId === ctx.scope && latest.cwd === project.cwd &&
-          latest.createdBy === ctx.msg.senderId && latest.codexThreadId === threadId &&
-          ctx.activeRuns.has(ctx.scope))
-        buttons.push({ label: '停止任务', cmd: 'task.stop', arg: latest.taskId });
-      buttons.push(following ? { label: '关闭自动刷新', cmd: 'sync.stop' } :
-        { label: '开启自动刷新', cmd: 'sync.auto' }, { label: '查看状态', cmd: 'status' });
-      card.elements[card.elements.length - 1] = choiceRow(buttons);
-      scopedCard(ctx, card);
-    }
-    if (cardId) await ctx.channel.updateCard(cardId, card);
-    else {
+    const latest = ctx.taskStore?.latestForScope(ctx.scope);
+    const buttons: Choice[] = [{ label: '刷新进度', cmd: 'sync' }];
+    if (latest && latest.chatId === ctx.msg.chatId && latest.scope === ctx.scope && latest.cwd === project.cwd &&
+        latest.createdBy === ctx.msg.senderId && latest.codexThreadId === threadId &&
+        ctx.activeRuns.has(ctx.scope))
+      buttons.push({ label: '停止任务', cmd: 'task.stop', arg: latest.taskId });
+    buttons.push(following ? { label: '关闭自动刷新', cmd: 'sync.stop' } :
+      { label: '开启自动刷新', cmd: 'sync.auto' }, { label: '查看状态', cmd: 'status' });
+    card.elements[card.elements.length - 1] = choiceRow(buttons);
+    scopedCard(ctx, card);
+    if (cardId) {
+      await afterCardAck(ctx);
+      if (currentThread(ctx, project) !== threadId) return;
+      await ctx.channel.updateCard(cardId, card);
+    } else {
       const sent = await ctx.channel.send(ctx.msg.chatId, { card },
         { replyTo: ctx.msg.messageId, ...(!isDm(ctx) ? { replyInThread: true } : {}) });
       cardId = sent.messageId;
@@ -776,6 +937,45 @@ async function privateSync(ctx: CommandContext, project: Project, args: string):
   if (auto && cardId) sync.start(ctx.scope, read, update, { intervalMs: 5_000, onError: () => sync.stop(ctx.scope) });
 }
 
+// Group actions are scoped by the verified chat binding, independently of the
+// owner's current DM selection. Never activate or reuse the DM remote grant.
+async function groupRemoteCommand(
+  ctx: CommandContext, project: Project, cmd: string, args: string,
+): Promise<void> {
+  const { cwd, projectKey, hostId } = project;
+  const token = routeToken(cwd);
+  const chat = ctx.msg.chatId;
+  const current = () => {
+    const bound = ctx.projectBindings?.findProjectByChat(chat);
+    return ctx.msg.chatId === chat && ctx.msg.senderId === requireOwner(ctx.controls.cfg) &&
+      ctx.msg.chatType === 'group' && bound?.chatId === chat && bound.cwd === cwd &&
+      bound.hostId === hostId && bound.projectKey === projectKey && routeForToken(token) === cwd;
+  };
+  if (!current()) return;
+  const agent = agentForRoute(ctx.agent, cwd);
+  if (!agent || agent === ctx.agent) throw new Error('项目没有可用的远程代理');
+  const scoped = { ...ctx, agent, remote: { token, current } };
+  try {
+    await projectCommand(scoped, project, cmd, args);
+  } catch (error) {
+    if (!current()) return;
+    log.warn('private', 'remote-group-command-failed', { cmd });
+    const reason = error instanceof Error && error.name === 'RemoteAccessError'
+      ? error.message : '服务器会话暂时不可用，请检查服务器连接。';
+    if (cmd !== 'sessions') return reply(scoped, reason);
+    // A cached title is for display only. Never turn its position into a
+    // selectable session ID or retain the prior list for /resume.
+    delete picker(ctx).sessions;
+    const result = await syncTitles(cwd);
+    if (!current()) return;
+    const preview = result.titles?.items.slice(0, pageSize).map(privateLabel) ?? [];
+    const source = result.status === 'offline' ? '上次同步' : '最近会话';
+    const detail = preview.length ? '\n\n' + source + '（仅供预览）\n' + preview.join('\n') : '';
+    await sendCommandCard(scoped, projectFeedbackCard(projectDisplayName(project),
+      reason + detail, [{ text: '刷新会话', value: { cmd: 'sessions' }, style: 'primary' }]));
+  }
+}
+
 async function dispatchPrivate(cmd: string, args: string, ctx: CommandContext): Promise<void> {
   const owner = requireOwner(ctx.controls.cfg);
   if (ctx.msg.senderId !== owner) return;
@@ -783,14 +983,17 @@ async function dispatchPrivate(cmd: string, args: string, ctx: CommandContext): 
   if (dm) {
     if (ctx.scope !== ctx.msg.chatId || ctx.msg.chatType !== 'p2p') return;
   } else {
-    if (!ctx.projectBindings?.findProjectByChat(ctx.msg.chatId)) return;
+    const expectedScope = ctx.msg.threadId ? ctx.msg.chatId + ':' + ctx.msg.threadId : ctx.msg.chatId;
+    if (ctx.msg.chatType !== 'group' || ctx.chatMode === 'p2p' || ctx.scope !== expectedScope ||
+        !ctx.projectBindings?.findProjectByChat(ctx.msg.chatId)) return;
     await assertPrivateGroup(ctx.channel, ctx.msg.chatId, owner);
   }
   try {
+    if (cmd === 'panel' && dm) return await panelAction(ctx,args);
     if (cmd === 'help') return reply(ctx, dm
-      ? '发「项目」先选本地 Mac 或服务器，也可发「项目 本地」或「项目 服务器名」。切换主机会解绑当前私聊项目。\n「项目 2」跳到当前主机第 2 页。用 /use 项目名 或 /use 序号 选择该主机的项目。\n服务器项目点「私聊使用」继续或新建会话，点「查看项目」只读浏览。远程任务限本人私聊，项目群和归档仅支持本地 Mac。\n/sessions 关键词 搜索会话 · /resume 序号 继续会话 · /archived 只读查看归档\n/new 新会话 · /status 状态 · /tasks 任务 · /stop 停止\n/sync 刷新 · /sync auto 自动刷新 · /sync stop 关闭自动刷新'
-      : '请新建话题输入需求，或发 /sessions 选择已有会话。\n/status 查看状态 · /tasks 任务 · /stop 停止 · /sync 刷新\n切换项目请私聊机器人。');
-    if (cmd === 'projects' || (cmd === 'welcome' && dm)) return await privateProjects(ctx, args);
+      ? '打开私聊 Pin 中的「Codex 项目面板」，或发「项目」。用下拉框选择主机和项目，切换主机会解绑当前私聊项目。\n「项目 2」跳到当前主机第 2 页。用 /use 项目名 或 /use 序号 选择该主机的项目。\n服务器项目点「私聊使用」继续或新建会话，点「只读预览」浏览会话标题。本地和服务器项目都可创建私人项目群。归档仅支持本地 Mac。\n/sessions 关键词 搜索会话 · /resume 序号 继续会话 · /archived 只读查看归档\n/new 新会话 · /status 状态 · /tasks 任务 · /stop 停止\n/sync 刷新 · /sync auto 自动刷新 · /sync stop 关闭自动刷新'
+      : '发「工作台」打开项目菜单，发「会话」选择已有会话，发「新建话题」开始新任务。在对应话题内回复需求。\n/status 查看状态 · /tasks 任务 · /stop 停止 · /sync 刷新\n切换项目请私聊机器人。');
+    if (dm && (cmd === 'projects' || cmd === 'welcome')) return await privateProjects(ctx, args);
     if (cmd === 'use' && !ctx.fromCardAction) return await chooseProject(ctx, args, 'numberOrName');
     if (cmd === 'project' && args.startsWith('work ')) return await chooseProject(ctx, args.slice(5), 'work');
     if (cmd === 'project' && args.startsWith('use ')) return await chooseProject(ctx, args.slice(4), 'use');
@@ -807,12 +1010,18 @@ async function dispatchPrivate(cmd: string, args: string, ctx: CommandContext): 
     const project = await currentProject(ctx);
     if (!project) {
       if (dm) return await privateProjects(ctx);
-      return;
+      return reply(ctx, '项目绑定已失效，请在私聊中重新选择项目。');
     }
+    if (!dm && (cmd === 'projects' || cmd === 'welcome'))
+      return await sendCommandCard(ctx, projectWelcomeCard(project));
     const remote = hostForRoute(project.cwd) !== 'local';
+    if (dm && ctx.fromCardAction && (
+      (ctx.cardRoute && ctx.cardRoute !== routeToken(project.cwd)) ||
+      (!remote && (cmd==='new'||cmd==='reset'||(cmd==='session'&&args==='new')) && !ctx.cardRoute)
+    )) return reply(ctx,'这张卡片与当前项目不匹配，请在项目面板重新选择。');
+    if (dm && !remote) ctx = {...ctx,localRoute:routeToken(project.cwd)};
     if (remote) {
-      if (!dm) return;
-      if (cmd === 'remote' && args.startsWith('page ')) return await viewRemote(ctx, project, args);
+      if (dm && cmd === 'remote' && args.startsWith('page ')) return await viewRemote(ctx, project, args);
       if (cmd === 'remote' && args.startsWith('action ')) {
         const match = /^action (\S+) (sessions(?:\.(?:page|refresh|search))?|session\.(?:open|detail)|new|sync(?:\.(?:auto|stop))?|status|tasks)(?: (\S+))?$/.exec(args);
         if (!ctx.fromCardAction || !match || match[1] !== routeToken(project.cwd))
@@ -820,29 +1029,33 @@ async function dispatchPrivate(cmd: string, args: string, ctx: CommandContext): 
         const [verb, sub] = match[2]!.split('.');
         cmd = verb!;
         args = [sub, match[3]].filter(Boolean).join(' ');
-      } else if (ctx.fromCardAction && !['task','tasks','sessions','status','sync'].includes(cmd)) {
+      } else if (ctx.fromCardAction && !['task','tasks','sessions','status','sync'].includes(cmd) &&
+          !(!dm && ((cmd === 'new' && !args) || (cmd === 'project' && args === 'status')))) {
         return reply(ctx, '此按钮没有绑定当前服务器项目，请重新发送 /sessions。');
       }
       if (cmd === 'sync' && args === 'stop') {
-        stopLiveView(ctx.channel);
+        if (dm) stopLiveView(ctx.channel);
         ctx.sessionSync?.stop(ctx.scope);
         return reply(ctx, '已停止当前卡片的自动同步。');
       }
-      if (cmd === 'sync' && (args === '' || args === 'auto') && !currentThread(ctx,project))
+      if (dm && cmd === 'sync' && (args === '' || args === 'auto') && !currentThread(ctx,project))
         return await viewRemote(ctx,project,args || 'sessions');
     }
     if (cmd === 'stop' && !args) return await handleStop('', ctx);
     if (cmd === 'tasks' && !args && ctx.taskStore) {
       const items = ctx.taskStore.list(Number.MAX_SAFE_INTEGER)
-        .filter(t => t.chatId === ctx.msg.chatId && t.cwd === project.cwd && t.createdBy === owner).slice(0, 8);
-      return await sendCommandCard(ctx, tasksCard(items));
+        .filter(t => t.chatId === ctx.msg.chatId && t.cwd === project.cwd && t.createdBy === owner &&
+          (!t.projectKey || t.projectKey === project.projectKey)).slice(0, 8);
+      return await sendCommandCard(ctx, tasksCard(items, dm ? 'privateDM' : 'privateGroup'));
     }
     if (cmd === 'task' && ctx.taskStore) {
       const [action, id] = args.split(' ');
       const item = id && ctx.taskStore.get(id);
       if (!item || item.chatId !== ctx.msg.chatId || item.cwd !== project.cwd || item.createdBy !== owner ||
-          (dm && item.scope !== ctx.scope)) return;
-      if (action === 'stop' && ctx.taskStore.latestForScope(item.scope)?.taskId !== id) return;
+          (item.projectKey && item.projectKey !== project.projectKey) || (dm && item.scope !== ctx.scope)) return;
+      if (action === 'stop' && (item.scope !== ctx.scope || item.topicId !== ctx.msg.threadId ||
+          ctx.taskStore.latestForScope(item.scope)?.taskId !== id))
+        return reply(ctx, '该任务需要在对应的话题内停止，请确认当前任务。');
       if (action === 'stop' || action === 'detail') return await handleTask(args, ctx);
     }
     if (!remote) return await projectCommand(ctx,project,cmd,args);
@@ -850,9 +1063,11 @@ async function dispatchPrivate(cmd: string, args: string, ctx: CommandContext): 
     const opening = cmd === 'session' && ctx.fromCardAction && /^open \S+$/.test(args);
     const changeTarget = creatingThread || opening || cmd === 'resume';
     if (!changeTarget && cmd !== 'sessions' && !(cmd === 'status' && !args) &&
+        !(!dm && cmd === 'project' && args === 'status') &&
         !(cmd === 'session' && ctx.fromCardAction && /^detail \S+$/.test(args)) &&
         !(cmd === 'sync' && (args === '' || args === 'auto')))
-      return reply(ctx,'远程项目只支持本人私聊。发送 /sessions 选择会话，或发 /new 新建。');
+      return reply(ctx,'服务器项目暂不支持该操作。发送 /sessions 选择会话，或发 /new 新建。');
+    if (!dm) return await acknowledgeCard(ctx, groupRemoteCommand(ctx, project, cmd, args));
     return await remoteCommand(ctx,project,changeTarget,scoped => projectCommand(scoped,project,cmd,args));
   } catch {
     log.warn('private', 'command-error', { direct: dm });
@@ -874,7 +1089,12 @@ async function projectCommand(ctx: CommandContext, project: Project, cmd: string
   }
   if (cmd === 'session' && args !== 'new') return await privateSession(ctx, project, args);
   if (((cmd === 'new' || cmd === 'reset') && !args) || (cmd === 'session' && args === 'new')) {
-    if (!dm) return reply(ctx, '点击群内「新建话题」并发送需求，即可开始新的会话。');
+    if (!dm) {
+      if (ctx.remote) await permittedSessions(ctx, project);
+      // The first reply starts the Codex session and binds this Feishu topic.
+      const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      return await sendCommandCard(ctx, topicWelcomeCard(project.name, '新会话 · ' + time, project.cwd, projectLocation(project)));
+    }
     if (ctx.activeRuns.has(ctx.scope)) return reply(ctx, '请先等待任务完成或发 /stop。');
     if (ctx.remote) {
       // Verify the selected host and exact directory now. As on the Mac,
@@ -890,10 +1110,17 @@ async function projectCommand(ctx: CommandContext, project: Project, cmd: string
   if (cmd === 'sync' && ['', 'auto', 'stop'].includes(args)) return await privateSync(ctx, project, args);
   if ((cmd === 'status' && !args) || (cmd === 'project' && args === 'status')) {
     const id = currentThread(ctx, project);
+    if (!dm && !id) {
+      const count = ctx.projectBindings?.topicsForProject(project.projectKey).filter(t =>
+        t.chatId === ctx.msg.chatId && t.createdBy === ctx.msg.senderId).length ?? 0;
+      return await sendCommandCard(ctx, projectFeedbackCard('Codex · ' + projectDisplayName(project),
+        '私人项目群 · 已连接 ' + count + ' 个话题。进入对应话题可查看会话进度。',
+        [{ text: '查看会话', value: { cmd: 'sessions' } }, { text: '查看任务', value: { cmd: 'tasks' } }]));
+    }
     const current = id ? (await permittedSessions(ctx, project)).find(s => s.threadId === id) : undefined;
     const label = current ? privateLabel(current.name || current.preview || '未命名会话') : '未绑定';
     const state = ctx.activeRuns.has(ctx.scope) ? '执行中'
-      : ctx.remote && !ctx.workspaces.remoteEnabled(ctx.scope, project.cwd) ? '只读浏览'
+      : dm && ctx.remote && !ctx.workspaces.remoteEnabled(ctx.scope, project.cwd) ? '只读浏览'
       : current ? sessionStatusText(current.status, current.activeFlags) : '空闲';
     return await sendCommandCard(ctx, projectFeedbackCard('Codex · ' + projectDisplayName(project),
       (dm ? '本人私聊' : '私人项目群') + ' · ' + state + '\n会话 · ' + label,
@@ -912,10 +1139,15 @@ export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
     '帮助': '/help', '怎么用': '/help',
     '已归档': '/archived', '归档会话列表':'/archived', '同步': '/sync', '刷新进度': '/sync', '刷新 Codex 进度': '/sync',
   };
-  // Inside a project topic every natural-language message belongs to Codex.
-  // Keep slash commands available for advanced users, but do not interpret
-  // words such as “状态” or “新建” as Bridge commands inside the conversation.
-  const inProjectTopic = Boolean(
+  // Thread groups also assign a thread ID to top-level messages. Exact
+  // shortcuts in personal groups must still reach the project controls.
+  const personal = isPersonal(ctx.controls.cfg);
+  if (personal) {
+    aliases['工作台'] = '/welcome';
+    aliases['项目工作台'] = '/welcome';
+    aliases['新建话题'] = '/session new';
+  }
+  const inProjectTopic = !personal && Boolean(
     ctx.msg.threadId && ctx.projectBindings?.findProjectByChat(ctx.msg.chatId),
   );
   const jump = isPersonal(ctx.controls.cfg) && isDm(ctx)
@@ -989,17 +1221,29 @@ export async function runCommandHandler(
  */
 async function reply(ctx: CommandContext, markdown: string): Promise<void> {
   try {
+    if (isPersonal(ctx.controls.cfg) && !isDm(ctx)) {
+      await ctx.channel.send(ctx.msg.chatId, { markdown });
+      return;
+    }
     await ctx.channel.send(ctx.msg.chatId, { markdown }, { replyTo: ctx.msg.messageId });
   } catch (err) {
     log.fail('command', err, { step: 'reply' });
   }
 }
 
-/** Replace the clicked card so the group keeps one visible source of truth. */
+/** In private thread groups edits to a collapsed root can be invisible.
+ * Keep the workbench and session topics intact and post menus at the top level. */
 async function sendCommandCard(ctx: CommandContext, card: object): Promise<void> {
   if (ctx.remote && !ctx.remote.current()) return;
   scopedCard(ctx, card);
-  if (ctx.fromCardAction) {
+  if (isPersonal(ctx.controls.cfg) && !isDm(ctx)) {
+    const sent = await ctx.channel.send(ctx.msg.chatId, { card });
+    if (!sent?.messageId) throw new Error('飞书没有返回项目群卡片的消息编号');
+    return;
+  }
+  if (ctx.fromCardAction && !ctx.panelSource) {
+    await afterCardAck(ctx);
+    if (ctx.remote && !ctx.remote.current()) return;
     try {
       await ctx.channel.updateCard(ctx.msg.messageId, card);
       return;
@@ -1041,6 +1285,8 @@ function expandTilde(p: string): string {
 
 async function handleNew(args: string, ctx: CommandContext): Promise<void> {
   const trimmed = args.trim();
+  if (!trimmed && ctx.fromCardAction && ctx.projectBindings?.findProjectByChat(ctx.msg.chatId))
+    return handleSession('new', ctx);
 
   // /new chat [name]  — spin up a fresh group chat bound to a fresh session
   if (trimmed === 'chat' || trimmed.startsWith('chat ')) {
@@ -1267,7 +1513,7 @@ async function handleTask(args: string, ctx: CommandContext): Promise<void> {
     );
     return;
   }
-  await sendCommandCard(ctx, taskDetailCard(target));
+  await sendCommandCard(ctx, taskDetailCard(target, !isPersonal(ctx.controls.cfg) || isDm(ctx)));
 }
 
 async function handlePreset(args: string, ctx: CommandContext): Promise<void> {
@@ -1451,7 +1697,9 @@ async function createSessionTopic(
   title: string,
 ): Promise<void> {
   if (!ctx.projectBindings) throw new Error('项目绑定存储未启用');
-  const root = await ctx.channel.send(ctx.msg.chatId, { card: topicWelcomeCard(project.name, title, project.cwd, projectLocation(project)) });
+  const card = scopedCard(ctx, topicWelcomeCard(project.name, title, project.cwd, projectLocation(project)));
+  const root = await ctx.channel.send(ctx.msg.chatId, { card });
+  if (!root?.messageId) throw new Error('飞书没有返回话题的消息编号');
   // `send()` returns the root message id (`om_...`), while topic messages
   // carry the separate Feishu thread id (`omt_...`). Persist the actual
   // thread id so inbound messages and card actions resolve the same binding.
@@ -1459,11 +1707,14 @@ async function createSessionTopic(
   await ctx.projectBindings.bindTopic({
     chatId: ctx.msg.chatId,
     topicId,
+    rootMessageId: root.messageId,
     projectKey: project.projectKey,
     codexThreadId: threadId,
     createdBy: ctx.msg.senderId,
     updatedAt: Date.now(),
   });
+  await ctx.projectBindings.flush();
+  if (isPersonal(ctx.controls.cfg)) return;
   await commandFeedback(ctx, '话题已创建', `会话：**${title}**\n项目群中已出现以“项目名 · 会话名”命名的新话题。进入该话题后，直接发送需求即可。`, [
     { text: '查看会话', value: { cmd: 'sessions' }, style: 'primary' },
   ]);
@@ -1743,12 +1994,18 @@ function reconcileTaskFromSession(
 const remoteStopMessage = '已请求中断当前服务器任务。如果连接中断，请在服务器上的 Codex 核对任务状态。';
 
 async function handleStop(_args: string, ctx: CommandContext): Promise<void> {
+  const cancelled = ctx.pending?.cancel(ctx.scope).length ?? 0;
   const ok = ctx.activeRuns.interrupt(ctx.scope);
+  if (cancelled && !ok) return reply(ctx,'已取消尚未开始的任务。');
+  const remote = isPersonal(ctx.controls.cfg) && (isDm(ctx) ? selectedHost(ctx) !== 'local'
+    : ctx.projectBindings?.findProjectByChat(ctx.msg.chatId)?.cwd.startsWith('ssh://'));
   log.info('command', 'stop', { interrupted: ok });
   await commandFeedback(
     ctx,
     ok ? '停止请求已发送' : '当前没有执行中的任务',
-    ok ? (isPersonal(ctx.controls.cfg) && isDm(ctx) && selectedHost(ctx) !== 'local' ? remoteStopMessage : '正在等待 Codex 停止当前任务。')
+    ok ? (remote ? remoteStopMessage : '正在等待 Codex 停止当前任务。')
+      : isPersonal(ctx.controls.cfg) && !isDm(ctx)
+      ? '当前话题没有执行中的任务。请在对应的话题内发送 /stop 或点进度卡上的「停止任务」。'
       : '当前聊天没有正在执行的任务。',
     [{ text: '刷新进度', value: { cmd: 'sync' }, style: 'primary' }],
   );

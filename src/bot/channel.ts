@@ -1,15 +1,15 @@
 import { stopLiveView } from '../project/live-view';
 import { keyForRoute, refreshRemoteProjects, remoteInfo } from '../project/routes';
 import { agentForRoute } from '../agent/codex/for-route';
-import { PrivateChannel, checkRecipient } from '../private-channel';
+import { PrivateChannel, canStartTopic, checkRecipient, matchesPrivateProject, projectTopic, resolveProjectThread } from '../private-channel';
 import type {
   LarkChannel,
   LarkChannelOptions,
   NormalizedMessage,
 } from '@larksuiteoapi/node-sdk';
-import { Domain, LoggerLevel, createLarkChannel } from '@larksuiteoapi/node-sdk';
+import { Domain, LoggerLevel, createLarkChannel, internalCache } from '@larksuiteoapi/node-sdk';
 import type { AgentAdapter, AgentUiRequest } from '../agent/types';
-import { handleCardAction } from '../card/dispatcher';
+import { handleCardAction, setUiTarget } from '../card/dispatcher';
 import { sendManagedCard, updateManagedCard } from '../card/managed';
 import { renderOmpUiRequestCard, renderOmpUiResultCard } from '../card/omp-ui';
 import { renderCard } from '../card/run-renderer';
@@ -67,7 +67,6 @@ import { fetchQuotedContext, renderQuotedBlock, type QuotedContext } from './quo
 import { removeReaction } from './reaction';
 import { isThreadScoped } from './scope';
 import { SessionSyncManager } from '../session/sync';
-import { showProjectWorkbench } from '../project/workbench';
 import { bindNativeTopicSession } from '../project/topic-session';
 import { fetchFeishuTopicTitle } from '../project/topic-title-sync';
 import { PROJECT_ROOTS, requireOwner, requireTestRoot } from '../private-test';
@@ -75,11 +74,37 @@ import { threadTitleFromText } from './thread-title';
 
 const DEBOUNCE_MS = 600;
 
+// SDK deduplication keys use the carrier id, operator and button value,
+// *not* the click event id. A 12-hour lock makes static menus one-shot.
+// Only navigation gets a short double-tap window. Keep the SDK's normal
+// retention for IMs, approvals, stop, command forms and unknown buttons.
+const NAVIGATION_DEBOUNCE_MS = 750;
+const EVENT_RETENTION_MS = 12 * 3_600_000;
+function navigationKey(key: string): boolean {
+  const payload = /^card:[^:]+:[^:]+:[^|]*\|[^|]*\|[^|]*\|(.*)$/.exec(key)?.[1];
+  if (!payload) return /^card:[^:]+:[^:]+:select_static\|panel_(host|project)\|/.test(key);
+  const cmd = /"cmd":"([a-z.]+)"/.exec(payload)?.[1] ?? '';
+  return /^(panel\.(host|project|home|back|refresh|work|preview)|projects(\.(host|page|refresh))?|project\.(sessions|status|open|use|work)|sessions(\.(search|page|refresh))?|session\.(detail|open)|archived(\.(page|detail))?|tasks|task\.detail|help|status|welcome|new|sync|remote\.page)$/.test(cmd)
+    || (cmd === 'session' && /"arg":"new"/.test(payload))
+    || (cmd === 'remote.action' && /"arg":"[^ "]+ (sessions(\.(page|refresh|search))?|session\.(detail|open)|new|sync|status|tasks)( |")/.test(payload))
+    || /^card:[^:]+:[^:]+:select_static\|panel_(host|project)\|/.test(key);
+}
+
+export const channelCache: NonNullable<LarkChannelOptions['cache']> = {
+  get: (key, options) => internalCache.get(key, options),
+  set: (key, value, expires, options) => {
+    if (options?.namespace === 'channel:seen' && (typeof key !== 'string' || !navigationKey(key)))
+      expires = Date.now() + EVENT_RETENTION_MS;
+    return internalCache.set(key, value, expires, options);
+  },
+};
+
 interface QueuedRoute {
   cwd: string;
   projectKey: string;
   session?: string;
   grant?: symbol;
+  groupTopic?: string;
 }
 const queuedRoute = new WeakMap<NormalizedMessage, QueuedRoute>();
 
@@ -94,7 +119,19 @@ function dmSelection(workspaces: WorkspaceStore, sessions: SessionStore, scope: 
 
 function remoteText(msg: NormalizedMessage): boolean {
   return msg.rawContentType === 'text' && !msg.resources.length &&
-    !msg.replyToMessageId && !!msg.content.trim();
+    (msg.chatType === 'group' || !msg.replyToMessageId) && !!msg.content.trim();
+}
+
+function groupSelection(bindings: ProjectBindingStore | undefined, msg: NormalizedMessage,
+                        activeRuns: ActiveRuns, tasks: JsonTaskStore) {
+  const project = bindings?.findProjectByChat(msg.chatId);
+  if (!bindings || !project || msg.chatType !== 'group') return;
+  const records = bindings.topicsForProject(project.projectKey).filter(t => t.chatId === msg.chatId);
+  const topics = new Map(records.map(t => [t.topicId, t.codexThreadId]));
+  const alias = msg.rootId && records.find(t => t.rootMessageId === msg.rootId)?.topicId;
+  const scope = msg.chatId + ':' + (msg.threadId || alias || msg.rootId || msg.messageId);
+  return {cwd:project.cwd, projectKey:project.projectKey, topics,
+    currentTask:activeRuns.has(scope) ? tasks.latestForScope(scope)?.taskId : undefined};
 }
 
 function matchesRemote(workspaces: WorkspaceStore, scope: string, project: Project, grant: symbol): boolean {
@@ -216,7 +253,9 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     },
     // Disable per-chat serialization so we can implement our own
     // debounce + run-chain policy (see pending-queue + runChain below).
+    cache: channelCache,
     safety: {
+      dedup: { ttl: NAVIGATION_DEBOUNCE_MS },
       chatQueue: { enabled: false },
     },
     // Attach raw Feishu event body to normalized events so we can read fields
@@ -251,14 +290,18 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     const firstMsg = batch[0];
     if (!firstMsg) return;
     pending.block(scope);
+    const start = activeRuns.starting(scope);
+    const signal = AbortSignal.any([shutdown.signal, start.signal]);
     void withTrace({ chatId: firstMsg.chatId }, async () => {
       log.info('flush', 'start', { scope, batchSize: batch.length });
       // Pool slot acquired here, released in finally. Across-the-bridge cap.
-      const release = await pool.acquire();
+      let release: (()=>void) | undefined;
       try {
+        release = await pool.acquire();
+        if (signal.aborted) return;
         const mode = await chatModeCache.resolve(channel, firstMsg.chatId);
         await runAgentBatch({
-          shutdown: shutdown.signal,
+          shutdown: signal,
           channel,
           agent,
           sessions,
@@ -276,7 +319,8 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       } catch (err) {
         log.fail('flush', err);
       } finally {
-        release();
+        start.done();
+        release?.();
         pending.unblock(scope);
         log.info('flush', 'end');
       }
@@ -286,17 +330,19 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   // Counter for stdout reconnect escalation; reset on `reconnected`.
   let consecutiveReconnects = 0;
 
+  const clickEvents = new Map<string,number>();
   channel.on({
     message: async (msg) => {
       // Freeze the route before awaiting even the private recipient check.
       const received = msg.chatType === 'p2p' ? dmSelection(workspaces, sessions, msg.chatId,
         activeRuns.has(msg.chatId) ? taskStore.latestForScope(msg.chatId)?.taskId : undefined,
       ) : undefined;
+      const group = msg.senderId === owner ? groupSelection(projectBindings, msg, activeRuns, taskStore) : undefined;
       if (shutdown.signal.aborted || !await guard.message(msg)) return;
       if(msg.chatType==='p2p') chatModeCache.rememberPrivate(msg.chatId);
       await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
         intakeMessage({
-          received, shutdown: shutdown.signal,
+          received, group, shutdown: shutdown.signal,
           channel,
           agent,
           sessions,
@@ -318,9 +364,17 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       log.info('intake', 'reject', { chatId: evt.chatId, reason: evt.reason });
     },
     cardAction: async (evt) => {
-      if (shutdown.signal.aborted || !await guard.card(evt.operator?.openId, evt.chatId,evt.messageId)) return;
-      if (guard.direct(evt.chatId)) chatModeCache.rememberPrivate(evt.chatId);
-      await withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
+      if (shutdown.signal.aborted || evt.operator?.openId !== owner) return;
+      const raw = evt.raw as {event_id?:string; header?:{event_id?:string}} | undefined;
+      const eventId = raw?.event_id || raw?.header?.event_id;
+      if (eventId) {
+        if ((clickEvents.get(eventId) ?? 0) > Date.now()) return;
+        if (clickEvents.size >= 8192) clickEvents.delete(clickEvents.keys().next().value!);
+        clickEvents.set(eventId, Date.now() + EVENT_RETENTION_MS);
+      }
+      const work = withTrace({ chatId: evt.chatId, msgId: evt.messageId }, async () => {
+        if (!await guard.card(evt.operator?.openId, evt.chatId,evt.messageId) || shutdown.signal.aborted) return;
+        if (guard.direct(evt.chatId)) chatModeCache.rememberPrivate(evt.chatId);
         await handleCardAction({
           channel,
           evt,
@@ -337,6 +391,12 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
           taskStore,
         });
       }).catch((err) => log.fail('cardAction', err));
+      // Feishu expects a prompt acknowledgement even when group privacy
+      // checks or the remote project lookup take several seconds.
+      let timeout: NodeJS.Timeout | undefined;
+      await Promise.race([work, new Promise<void>(resolve => {
+        timeout = setTimeout(resolve, raw && guard.direct(evt.chatId) ? 50 : 1200);
+      })]).finally(() => clearTimeout(timeout));
     },
     reconnecting: () => {
       consecutiveReconnects++;
@@ -417,6 +477,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
 
 interface IntakeDeps {
   received?: ReturnType<typeof dmSelection>;
+  group?: ReturnType<typeof groupSelection>;
   shutdown: AbortSignal;
   channel: LarkChannel;
   agent: AgentAdapter;
@@ -443,7 +504,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     activeRuns,
     media,
     pending,
-    msg,
+    msg: original,
     controls,
     chatModeCache,
     projectCatalog,
@@ -454,10 +515,18 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
 
   // Resolve scope (and underlying chat mode) once at intake — every
   // downstream consumer keys off these.
-  const chatMode = await chatModeCache.resolve(channel, msg.chatId);
-  const project = projectBindings?.findProjectByChat(msg.chatId);
+  const chatMode = await chatModeCache.resolve(channel, original.chatId);
+  const project = projectBindings?.findProjectByChat(original.chatId);
+  let msg = original;
+  if (original.chatType === 'group') {
+    if (!project || !projectBindings || !deps.group || chatMode === 'p2p' ||
+        deps.group.cwd !== project.cwd || deps.group.projectKey !== project.projectKey) return;
+    const ids = await resolveProjectThread(channel, project, projectBindings, original);
+    if (!ids) return;
+    msg = {...original, ...ids};
+  } else if (project || chatMode !== 'p2p') return;
   const threadScoped = isThreadScoped(chatMode, msg.threadId, Boolean(project));
-  const topicBinding = findTopicBinding(projectBindings, msg.chatId, msg.threadId, msg.rootId);
+  const topicBinding = project && projectBindings ? projectTopic(projectBindings, project, msg) : undefined;
   const scope = threadScoped
     ? `${msg.chatId}:${msg.threadId}`
     : msg.chatId;
@@ -519,6 +588,17 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
+  const currentGroup = () => {
+    if (!deps.group || !project || !projectBindings || !msg.threadId || !threadScoped) return false;
+    const current = projectBindings.findProjectByChat(msg.chatId);
+    if (!matchesPrivateProject(current,msg.chatId) || current.cwd !== deps.group.cwd ||
+        current.projectKey !== deps.group.projectKey) return false;
+    const topic = projectTopic(projectBindings, current, msg);
+    const receivedSession = deps.group.topics.get(msg.threadId) ??
+      (msg.rootId ? deps.group.topics.get(msg.rootId) : undefined);
+    return topic?.codexThreadId === receivedSession && topic?.topicId === topicBinding?.topicId;
+  };
+  if (project && !currentGroup()) return;
   const handled = await tryHandleCommand({
     channel,
     msg,
@@ -536,16 +616,32 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     sessionSync,
   });
   if (handled) {
-    const dropped = pending.cancel(scope);
-    log.info('intake', 'command', { scope, droppedPending: dropped.length });
+    // Only commands that explicitly stop or change the target may clear pending work.
+    log.info('intake', 'command', { scope });
     return;
   }
 
   if (deps.shutdown.aborted) return;
   const received = deps.received;
   const rejectMessage = async (markdown: string) => {
-    await channel.send(msg.chatId, { markdown }, { replyTo: msg.messageId });
+    await channel.send(msg.chatId, { markdown }, { replyTo: msg.messageId, ...(threadScoped ? { replyInThread: true } : {}) });
   };
+  const steering = msg.content.trimStart().startsWith('!');
+  const receivedTask = received?.currentTask ?? deps.group?.currentTask;
+  const sameSteeringTask = () => {
+    const task = taskStore.latestForScope(scope);
+    return !!receivedTask && activeRuns.has(scope) && task?.taskId === receivedTask &&
+      task.status === 'running' && task.chatId === msg.chatId && task.createdBy === msg.senderId &&
+      task.topicId === msg.threadId;
+  };
+  if (steering && !sameSteeringTask())
+    return rejectMessage('当前没有可调整的运行中任务，未提交调整。');
+  if (project && !topicBinding) {
+    if (!await canStartTopic(channel,msg)) {
+      return rejectMessage('未启动任务。请在「Codex 工作话题」中回复，或从工作台点「查看会话」或「新建话题」。');
+    }
+    if (deps.shutdown.aborted || !currentGroup()) return;
+  }
   if (received) {
     const current = dmSelection(workspaces, sessions, scope);
     if (received.host !== current.host || received.cwd !== current.cwd ||
@@ -554,12 +650,30 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     }
   }
   let executionProject = project;
-  // A private group is always tied to its local project. Only an unbound
-  // owner DM with an explicit grant can enter the remote execution path.
+  // In a verified private group the group binding is the grant. Never use a
+  // DM workspace, its grant, or an unbound scope's remembered session here.
   if (getAgentBackend(controls.cfg) === 'codex') {
-    if (project && !msg.threadId) {
-      if (projectBindings) await showProjectWorkbench(channel, projectBindings, project);
-      pending.cancel(scope);
+    if (project?.cwd.startsWith('ssh://')) {
+      if (!deps.group || !currentGroup() || msg.senderId !== requireOwner(controls.cfg)) return;
+      if (!remoteText(msg)) return rejectMessage('服务器任务仅接收文字，请移除附件后重发。');
+      const session = topicBinding?.codexThreadId;
+      if (sessions.getRaw(scope)?.sessionId && (!session || sessions.resumeFor(scope,project.cwd) !== session))
+        return rejectMessage('会话记录与当前话题不匹配，请从工作台重新打开会话。');
+      if (deps.group.currentTask || activeRuns.has(scope) || steering) {
+        if (!steering)
+          return rejectMessage('当前话题的任务正在运行。请等待完成，或在调整内容前加 !，也可发送 /stop。');
+        await checkRecipient(channel,msg.chatId);
+        const task = taskStore.latestForScope(scope);
+        if (deps.shutdown.aborted || !task || task.taskId !== deps.group.currentTask || task.status !== 'running' ||
+            task.chatId !== msg.chatId || task.topicId !== msg.threadId || task.createdBy !== msg.senderId ||
+            task.projectKey !== project.projectKey || task.cwd !== project.cwd || !session ||
+            task.codexThreadId !== session || !activeRuns.has(scope) || !currentGroup())
+          return rejectMessage('没有可确认的当前话题任务，未提交调整。');
+        const sent = await activeRuns.submitPrompt(scope,'steer',msg.content.trim()).catch(() => false);
+        return rejectMessage(sent ? '已把这条调整加入当前服务器任务。' : '未能提交调整，请检查当前任务状态。');
+      }
+      queuedRoute.set(msg, {cwd:project.cwd,projectKey:project.projectKey,session,groupTopic:msg.threadId});
+      pending.push(scope,msg);
       return;
     }
     const selected=workspaces.cwdFor(scope);
@@ -579,13 +693,13 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
         return rejectMessage('服务器、项目或会话已变更，未发送任务。请重新选择。');
       }
       if (deps.shutdown.aborted) return;
-      if (received.currentTask || activeRuns.has(scope)) {
+      if (received.currentTask || activeRuns.has(scope) || steering) {
         // Do not silently create another turn or replay a follow-up after a disconnect.
-        if (!msg.content.trimStart().startsWith('!')) {
+        if (!steering) {
           return rejectMessage('当前服务器任务仍在运行。请等待完成，或在调整内容前加 !，也可发送 /stop。');
         }
         const task = taskStore.latestForScope(scope);
-        if (!task || task.taskId !== received.currentTask || task.status !== 'running' ||
+        if (!task || !sameSteeringTask() ||
             task.chatId !== scope || task.createdBy !== msg.senderId ||
             task.projectKey !== remote.projectKey || task.cwd !== selected || !received.session ||
             task.codexThreadId !== received.session || !refreshRemoteProjects() ||
@@ -617,15 +731,16 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     }
   }
 
-  const localStillSelected = () => !deps.shutdown.aborted && (!received || (
+  const localStillSelected = () => !deps.shutdown.aborted && (project ? currentGroup() : !!received && (
     received.host === 'local' && received.cwd === executionProject?.cwd && !!received.cwd &&
     (workspaces.selectedHost(scope) ?? 'local') === 'local' && workspaces.cwdFor(scope) === received.cwd &&
     received.session === sessions.resumeFor(scope, received.cwd) &&
     (!activeRuns.has(scope) || taskStore.latestForScope(scope)?.cwd === received.cwd)
   ));
   if (!localStillSelected()) return;
+  if (steering && !sameSteeringTask()) return rejectMessage('原任务已结束或已切换，未提交调整。');
   if (await submitToActiveRun({
-    stillSelected: localStillSelected,
+    stillSelected: () => localStillSelected() && (!steering || sameSteeringTask()),
     channel,
     activeRuns,
     media,
@@ -638,11 +753,12 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return;
   }
 
-  if (!executionProject) return;
+  if (steering || !executionProject) return;
   if (!localStillSelected()) return;
   queuedRoute.set(msg, {
     cwd: requireTestRoot(executionProject.cwd), projectKey: executionProject.projectKey,
-    session: topicBinding?.codexThreadId ?? sessions.resumeFor(scope, executionProject.cwd),
+    session: project ? topicBinding?.codexThreadId : sessions.resumeFor(scope, executionProject.cwd),
+    groupTopic: project ? msg.threadId : undefined,
   });
   const size = pending.push(scope, msg);
   log.info('intake', 'queued', { scope, queueSize: size, debounceMs: DEBOUNCE_MS });
@@ -692,7 +808,8 @@ async function submitToActiveRun(deps: {
         { replyTo: msg.messageId, ...(msg.threadId ? { replyInThread: true } : {}) },
       );
     }
-    return submitted;
+    // A refused steering request is terminal. Never replay it as a new turn.
+    return kind === 'steer' || submitted;
   } catch (err) {
     if (kind !== 'steer') throw err;
     log.warn('agent', 'steer-failed', { scope, error: err instanceof Error ? err.message : String(err) });
@@ -753,18 +870,22 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const threadId = firstMsg.threadId;
   const ticket = queuedRoute.get(firstMsg);
   if (!ticket || deps.shutdown.aborted) return;
-  const remote = ticket.grant !== undefined;
+  const group = ticket.groupTopic !== undefined;
+  const remote = ticket.grant !== undefined || (group && ticket.cwd.startsWith('ssh://'));
   const changed = () => channel.send(chatId, {
     markdown:'等待期间项目、会话或授权已变更，本次任务未执行。请确认当前会话后重发。',
-  }, {replyTo:lastMsg.messageId});
+  }, {replyTo:lastMsg.messageId, ...(group ? {replyInThread:true} : {})});
   await checkRecipient(channel,chatId);
+  if (deps.shutdown.aborted) return;
   if (batch.some(msg => {
     const route = queuedRoute.get(msg);
     return !route || route.grant !== ticket.grant || route.cwd !== ticket.cwd ||
       route.projectKey !== ticket.projectKey || route.session !== ticket.session ||
       msg.senderId !== requireOwner(controls.cfg) || msg.chatId !== chatId ||
-      (remote && (msg.chatType !== 'p2p' || scope !== chatId || mode !== 'p2p' ||
-        !!msg.threadId || !remoteText(msg)));
+      route.groupTopic !== ticket.groupTopic || (remote && !remoteText(msg)) ||
+      (group ? (ticket.grant || msg.chatType !== 'group' || mode === 'p2p' ||
+        msg.threadId !== ticket.groupTopic || scope !== chatId + ':' + ticket.groupTopic)
+        : (msg.chatType !== 'p2p' || scope !== chatId || mode !== 'p2p' || !!msg.threadId));
   })) {
     await changed();
     return;
@@ -774,6 +895,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     m.resources.map((r) => ({ messageId: m.messageId, resource: r })),
   );
   const attachments = remote ? [] : await media.resolve(chatId, resourceItems);
+  if (deps.shutdown.aborted) return;
   if (attachments.length > 0) {
     log.info('media', 'resolved', { count: attachments.length });
   }
@@ -785,7 +907,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   // quoted by multiple messages in one batch only fetches once. Filter out
   // ids that are themselves in the batch — those are already in the prompt.
   const batchIds = new Set(batch.map((m) => m.messageId));
-  const quoteTargets = [
+  const quoteTargets = remote ? [] : [
     ...new Set(
       batch
         .map((m) => m.replyToMessageId)
@@ -795,6 +917,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   const quotes: QuotedContext[] = [];
   for (const targetId of quoteTargets) {
     const q = await fetchQuotedContext(channel, targetId);
+    if (deps.shutdown.aborted) return;
     if (q) {
       quotes.push(q);
       log.info('quote', 'fetched', {
@@ -816,26 +939,35 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   log.info('prompt', 'built', { promptChars: prompt.length, quotes: quotes.length });
 
   const boundProject = projectBindings?.findProjectByChat(chatId);
-  if (remote && (boundProject || !refreshRemoteProjects() || !remoteInfo(ticket.cwd))) {
+  if (group !== !!boundProject || (remote && (!refreshRemoteProjects() || !remoteInfo(ticket.cwd)))) {
     await changed();
     return;
   }
   const project = boundProject ?? await projectCatalog?.get(ticket.projectKey);
-  let topicBinding = findTopicBinding(projectBindings, chatId, threadId, firstMsg.rootId);
+  if (deps.shutdown.aborted) return;
+  let topicBinding = boundProject && projectBindings ? projectTopic(projectBindings, boundProject, firstMsg) : undefined;
   const threadScoped = isThreadScoped(mode, threadId, Boolean(boundProject));
   const nativeTopicId = threadScoped ? (threadId ?? firstMsg.rootId) : undefined;
-  const title = nativeTopicId
+  const title = nativeTopicId && !remote && topicBinding
     ? await fetchFeishuTopicTitle(
       channel,
       nativeTopicId,
-      firstMsg.rootId ?? (!topicBinding ? firstMsg.messageId : undefined),
+      firstMsg.rootId ?? topicBinding.rootMessageId,
     ) ?? fallbackTitle
     : fallbackTitle;
+  if (deps.shutdown.aborted) return;
   await checkRecipient(channel,chatId);
   if (deps.shutdown.aborted) return;
   // Nothing between this final check and agent.run may yield control: the
   // owner could otherwise select a different host or session during a flush.
-  const resumeFrom = topicBinding?.codexThreadId ?? sessions.resumeFor(scope, ticket.cwd);
+  const groupStillBound = (session?: string) => {
+    const current = projectBindings?.findProjectByChat(chatId);
+    return !!projectBindings && matchesPrivateProject(current,chatId) &&
+      current.cwd === ticket.cwd && current.projectKey === ticket.projectKey &&
+      isProjectAllowed(controls.cfg, ticket.projectKey, firstMsg.senderId) &&
+      batch.every(msg => projectTopic(projectBindings, current, msg)?.codexThreadId === session);
+  };
+  const resumeFrom = group ? topicBinding?.codexThreadId : sessions.resumeFor(scope, ticket.cwd);
   if (!project || project.cwd !== ticket.cwd || project.projectKey !== ticket.projectKey ||
       resumeFrom !== ticket.session || (topicBinding && (topicBinding.projectKey !== ticket.projectKey ||
       topicBinding.createdBy !== requireOwner(controls.cfg))) ||
@@ -843,7 +975,13 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     await changed();
     return;
   }
-  if (ticket.grant) {
+  if (group) {
+    if (!nativeTopicId || !groupStillBound(resumeFrom) || activeRuns.has(scope) ||
+        (remote && sessions.getRaw(scope)?.sessionId && (!resumeFrom || sessions.resumeFor(scope,ticket.cwd) !== resumeFrom))) {
+      await changed();
+      return;
+    }
+  } else if (ticket.grant) {
     if (topicBinding || projectBindings?.findProjectByChat(chatId) || !refreshRemoteProjects() ||
         !matchesRemote(workspaces, scope, project, ticket.grant) || firstMsg.senderId !== requireOwner(controls.cfg) ||
         (sessions.getRaw(scope)?.sessionId && !resumeFrom) ||
@@ -905,7 +1043,8 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       error: truncateTaskText(err instanceof Error ? err.message : String(err), 280),
     });
     if (remote) {
-      await channel.send(chatId, { markdown:'服务器任务启动失败，请检查服务器连接和项目授权。' }, { replyTo:lastMsg.messageId });
+      await channel.send(chatId, { markdown:'服务器任务启动失败，请检查服务器连接和项目授权。' },
+        { replyTo:lastMsg.messageId, ...(group ? {replyInThread:true} : {}) });
       return;
     }
     throw err;
@@ -948,32 +1087,35 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   let expectedSession = resumeFrom;
   const uiHooks: AgentStreamHooks = {
     async onSystem(sessionId, effectiveCwd) {
-      if (ticket.grant && (effectiveCwd !== cwd || (expectedSession && sessionId !== expectedSession) ||
-          !matchesRemote(workspaces, scope, project, ticket.grant) || deps.shutdown.aborted)) {
-        await run.stop().catch(() => {});
-        throw new Error('服务器会话与本次任务不匹配，已停止。');
+      if (remote || group) {
+        try {
+          if (group) await checkRecipient(channel,chatId);
+          if (effectiveCwd !== cwd || (expectedSession && sessionId !== expectedSession) ||
+              (group && !groupStillBound(expectedSession)) ||
+              (ticket.grant && !matchesRemote(workspaces, scope, project, ticket.grant)) || deps.shutdown.aborted)
+            throw new Error('会话与本次任务不匹配，已停止。');
+        } catch (err) {
+          await run.stop().catch(() => {});
+          throw err;
+        }
       }
       expectedSession = sessionId;
       taskStore.update(task.taskId, { codexThreadId: sessionId, stage: '已连接 Codex 会话' });
-      if (!projectBindings) return;
-      if (topicBinding) {
-        if (sessionId === topicBinding.codexThreadId) return;
-        await projectBindings.updateTopicSession(topicBinding.chatId, topicBinding.topicId, sessionId);
-        log.info('session', 'topic-rebound', {
-          topicId: topicBinding.topicId,
-          previousSessionId: topicBinding.codexThreadId,
-          sessionId,
-        });
-        topicBinding = { ...topicBinding, codexThreadId: sessionId, updatedAt: Date.now() };
-        return;
-      }
-      if (!project || !nativeTopicId) return;
+      if (!projectBindings || topicBinding || !nativeTopicId) return;
       const result = await bindNativeTopicSession(projectBindings, {
         project,
         chatId,
         topicId: nativeTopicId,
+        rootMessageId: firstMsg.rootId || (!firstMsg.replyToMessageId ? firstMsg.messageId : undefined),
         sessionId,
         createdBy: firstMsg.senderId,
+      }).then(result => {
+        if (result.binding.codexThreadId !== sessionId || !groupStillBound(sessionId))
+          throw new Error('话题绑定已变化，已停止执行。');
+        return result;
+      }).catch(async err => {
+        await run.stop().catch(() => {});
+        throw err;
       });
       topicBinding = result.binding;
       log.info('session', result.created ? 'native-topic-bound' : 'native-topic-reused', {
@@ -993,28 +1135,33 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         if (existing) {
           await updateManagedCard(channel, existing.messageId, renderOmpUiRequestCard(request, scope));
           existing.title = request.title;
+          setUiTarget(channel,existing.messageId,{scope,taskId:task.taskId,requestId:request.id});
           return;
         }
         const sent = await sendManagedCard(channel, chatId, renderOmpUiRequestCard(request, scope), lastMsg.messageId, threadScoped);
+        setUiTarget(channel,sent.messageId,{scope,taskId:task.taskId,requestId:request.id});
         uiCards.set(request.id, { messageId: sent.messageId, title: request.title });
       } catch (err) {
-        if (remote) {
-          // A failed approval delivery must not leave an unanswerable request
-          // indefinitely suspended with the idle watchdog paused.
-          try {
-            activeRuns.respondToUi(scope, request.id, { cancelled: true });
-          } finally {
-            handle.interrupted = true;
-            await run.stop().catch(() => {});
-          }
-        }
+        // No request should remain suspended when Feishu cannot show it.
         log.fail('omp-ui', err, { scope, requestId: request.id, method: request.method });
+        try {
+          activeRuns.respondToUi(scope, request.id, { cancelled: true });
+        } catch (cancelError) {
+          log.fail('omp-ui', cancelError, {scope, step:'cancel-undeliverable'});
+        } finally {
+          handle.pendingUiRequests.delete(request.id);
+          handle.interrupted = true;
+          await run.stop().catch(() => {});
+        }
+        await channel.send(chatId, { markdown:'飞书未能送达审批或输入卡片，已停止当前任务。' }, sendOpts)
+          .catch(() => {});
       }
     },
     async onUiCancel(targetId) {
       taskStore.update(task.taskId, { status: 'running', stage: '继续执行' });
       const entry = uiCards.get(targetId);
       if (!entry) return;
+      setUiTarget(channel,entry.messageId);
       try {
         await updateManagedCard(channel, entry.messageId, renderOmpUiResultCard(entry.title, 'cancelled'));
       } catch (err) {
@@ -1056,7 +1203,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         chatId,
         sendOpts,
         renderNonStreamingCard((state) => renderCard(filterForPrefs(state), {
-          sessionActions: Boolean(project && threadScoped),
+          sessionActions: Boolean(project && threadScoped && !remote),
           remoteHost: remote ? project.hostId : undefined,
           taskId: task.taskId,
         })),
@@ -1131,24 +1278,12 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     failTask(err);
     log.fail('stream', err);
   } finally {
+    for (const {messageId} of uiCards.values()) setUiTarget(channel,messageId);
     activeRuns.unregister(scope, run);
     if (reactionId) {
       await removeReaction(channel, lastMsg.messageId, reactionId!);
     }
   }
-}
-
-function findTopicBinding(
-  bindings: ProjectBindingStore | undefined,
-  chatId: string,
-  threadId: string | undefined,
-  rootId: string | undefined,
-): import('../project/types').TopicBinding | undefined {
-  if (!bindings) return undefined;
-  // New bindings use the real `omt_...` thread id. The root-id fallback keeps
-  // topics created by older bridge versions usable after this migration.
-  return (threadId ? bindings.findTopic(chatId, threadId) : undefined)
-    ?? (rootId ? bindings.findTopic(chatId, rootId) : undefined);
 }
 
 function taskPatchFromRunState(state: RunState): Partial<TaskRecord> {

@@ -62,10 +62,13 @@ export class JsonProjectBindingStore implements ProjectBindingStore {
   async bindTopic(binding: TopicBinding): Promise<void> {
     const key = topicKey(binding.chatId, binding.topicId);
     const current = this.data.topics[key];
-    if (current && current.codexThreadId !== binding.codexThreadId) {
+    if (current && (current.codexThreadId !== binding.codexThreadId ||
+        current.projectKey !== binding.projectKey || current.createdBy !== binding.createdBy)) {
       throw new Error(`topic already belongs to session: ${current.codexThreadId}`);
     }
-    const other = Object.values(this.data.topics).find((topic) => topic.codexThreadId === binding.codexThreadId && topicKey(topic.chatId, topic.topicId) !== key);
+    // Cloned histories can carry the same thread ID on different hosts.
+    const other = Object.values(this.data.topics).find((topic) => topic.projectKey === binding.projectKey &&
+      topic.codexThreadId === binding.codexThreadId && topicKey(topic.chatId, topic.topicId) !== key);
     if (other) throw new Error(`session already belongs to topic: ${topicKey(other.chatId, other.topicId)}`);
     this.data.topics[key] = binding;
     this.schedulePersist();
@@ -75,7 +78,8 @@ export class JsonProjectBindingStore implements ProjectBindingStore {
     const key = topicKey(chatId, topicId);
     const current = this.data.topics[key];
     if (!current) throw new Error(`topic not found: ${key}`);
-    const other = Object.values(this.data.topics).find((topic) => topic.codexThreadId === codexThreadId && topicKey(topic.chatId, topic.topicId) !== key);
+    const other = Object.values(this.data.topics).find((topic) => topic.projectKey === current.projectKey &&
+      topic.codexThreadId === codexThreadId && topicKey(topic.chatId, topic.topicId) !== key);
     if (other) throw new Error(`session already belongs to topic: ${topicKey(other.chatId, other.topicId)}`);
     this.data.topics[key] = { ...current, codexThreadId, updatedAt: Date.now() };
     this.schedulePersist();
@@ -89,8 +93,9 @@ export class JsonProjectBindingStore implements ProjectBindingStore {
     return this.data.topics[topicKey(chatId, topicId)];
   }
 
-  findTopicByThread(threadId: string): TopicBinding | undefined {
-    return Object.values(this.data.topics).find((topic) => topic.codexThreadId === threadId);
+  findTopicByThread(threadId: string, projectKey?: string): TopicBinding | undefined {
+    return Object.values(this.data.topics).find((topic) => topic.codexThreadId === threadId &&
+      (projectKey === undefined || topic.projectKey === projectKey));
   }
 
   projectFor(projectKey: string): Project | undefined {

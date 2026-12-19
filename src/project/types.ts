@@ -43,6 +43,8 @@ export interface SessionDetail extends SessionSummary {
 export interface TopicBinding {
   chatId: string;
   topicId: string;
+  /** Feishu message ID for replying to an already connected topic. */
+  rootMessageId?: string;
   projectKey: string;
   codexThreadId: string;
   createdBy: string;
@@ -57,7 +59,7 @@ export interface ProjectBindingStore {
   updateTopicSession(chatId: string, topicId: string, codexThreadId: string): Promise<void>;
   findProjectByChat(chatId: string): Project | undefined;
   findTopic(chatId: string, topicId: string): TopicBinding | undefined;
-  findTopicByThread(threadId: string): TopicBinding | undefined;
+  findTopicByThread(threadId: string, projectKey?: string): TopicBinding | undefined;
   projectFor(projectKey: string): Project | undefined;
   topicsForProject(projectKey: string): TopicBinding[];
   allTopics?(): TopicBinding[];

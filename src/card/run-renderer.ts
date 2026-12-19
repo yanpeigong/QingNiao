@@ -58,7 +58,7 @@ export function renderCard(state: RunState, options: RunCardOptions = {}): objec
     const usage = usagePanel(state, options.sessionActions === true);
     if (usage) elements.push(usage);
     if (state.footer) elements.push(footerStatus(state.footer));
-    elements.push(stopButton(options.remoteHost ? options.taskId : undefined));
+    elements.push(stopButton(options.taskId));
   } else if (state.terminal === 'done') {
     elements.push(completionEvidence(state, options.taskId));
     if (state.sessionId && options.sessionActions) elements.push(completionActions(state));

@@ -4,6 +4,7 @@ export interface NativeTopicSessionInput {
   project: Project;
   chatId: string;
   topicId: string;
+  rootMessageId?: string;
   sessionId: string;
   createdBy: string;
   updatedAt?: number;
@@ -26,6 +27,7 @@ export async function bindNativeTopicSession(
   const binding: TopicBinding = {
     chatId: input.chatId,
     topicId: input.topicId,
+    ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
     projectKey: input.project.projectKey,
     codexThreadId: input.sessionId,
     createdBy: input.createdBy,

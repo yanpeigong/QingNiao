@@ -2,7 +2,7 @@ import { it, vi, expect } from 'vitest';
 import { mkdtemp } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { startChannel } from './channel';
+import { startChannel, channelCache } from './channel';
 import { personalPreferences, PROJECT_ROOTS } from '../private-test';
 import { JsonProjectBindingStore } from '../project/store';
 import { LocalProjectCatalog } from '../project/catalog';
@@ -51,7 +51,7 @@ it('checks owner, card selection, DM resume, read-only archive, private topic an
  const bridge=await startChannel({agent,cfg,controls,sessions,workspaces,projectCatalog,projectBindings,taskStore});
  const handlers=io.on.mock.calls[0]![0];
  const msg=(content:string,chatId='oc_dm',senderId=owner)=>handlers.message({content,messageId:'om_in'+(++seq),chatId,senderId,chatType:chatId==='oc_dm'?'p2p':'group',threadId:chatId==='oc_dm'?undefined:'omt_topic',mentions:[],resources:[],createTime:Date.now(),rawContentType:'text'});
- const click=(cmd:string,arg='',chatId='oc_dm',openId=owner)=>handlers.cardAction({chatId,messageId:'om_clicked',operator:{openId},action:{value:{cmd,arg}}});
+ const click=(cmd:string,arg='',chatId='oc_dm',openId=owner)=>handlers.cardAction({chatId,messageId:'om_clicked_'+chatId,operator:{openId},action:{value:{cmd,arg}}});
  try {
   await msg('项目','oc_dm','ou_anon'); expect(io.send).not.toHaveBeenCalled();
   await msg('项目');
@@ -60,15 +60,37 @@ it('checks owner, card selection, DM resume, read-only archive, private topic an
   const lastCard=()=>io.send.mock.calls.at(-1)?.[1]?.card;
   const button=(label:string)=>lastCard().elements.flatMap((e:any)=>e.actions??[]).find((b:any)=>b.text.content===label);
   const press=async(b:any)=>handlers.cardAction({chatId:'oc_dm',messageId:'om_'+seq,operator:{openId:owner},action:{value:b.value,tag:'button'}});
-  const hostButton=(host:string)=>button((host==='local'?'本地 Mac':host)+'（'+ROUTES.filter(route=>hostForRoute(route)===host).length+' 个项目）');
+  const home='om_'+seq;
+  const panel=()=>io.updateCard.mock.calls.at(-1)?.[1]??lastCard();
+  const select=(name:string)=>panel().body.elements.find((e:any)=>e.name==='panel_'+name);
+  const choose=(s:any,n:number,who=owner)=>handlers.cardAction({chatId:'oc_dm',messageId:home,operator:{openId:who},
+    action:{value:s.behaviors[0].value,option:s.options[n].value,name:s.name,tag:'select_static'}});
   expect(HOSTS).toHaveLength(5);
-  expect(lastCard().header.title.content).toContain('选择主机');
-  expect(button('私聊使用')).toBeUndefined();
-  for(const host of HOSTS) {
-    expect(hostButton(host).value).toMatchObject({cmd:'projects.host',arg:host});
-    expect(hostButton(host).value).toEqual(hostButton(host).behaviors[0].value);
-  }
-  await press(hostButton('local'));
+  expect(panel().schema).toBe('2.0');
+  expect(panel().header.title.content).toContain('项目面板');
+  const original=select('host');
+  expect(original.options.map((o:any)=>o.value.split(':')[1])).toEqual(HOSTS);
+  expect(select('project').options).toHaveLength(21);
+  await choose(original,1,'ou_anon');
+  expect(io.updateCard).not.toHaveBeenCalled();
+  await choose(original,1);
+  expect(workspaces.selectedHost('oc_dm')).toBe(HOSTS[1]);
+  expect(select('project').options).toHaveLength(ROUTES.filter(r=>hostForRoute(r)===HOSTS[1]).length);
+  await choose(select('project'),0);
+  const picked=JSON.stringify(panel());
+  expect(picked).toContain('创建项目群');
+  expect(picked).toContain('私聊使用');
+  expect(picked).toContain('只读预览');
+  expect(workspaces.cwdFor('oc_dm')).toBeUndefined();
+  await choose(original,0);
+  expect(workspaces.selectedHost('oc_dm')).toBe(HOSTS[1]);
+  expect(JSON.stringify(panel())).toContain('最新选择');
+  await choose(select('host'),0);
+  expect(select('project').options).toHaveLength(21);
+  expect(io.updateCard.mock.calls.every(([id])=>id===home)).toBe(true);
+  expect(run).not.toHaveBeenCalled();
+  io.updateCard.mockClear();
+  await msg('项目 本地');
   expect(lastCard().header.title.content).toContain('本地项目 · 21');
   const checkPage=(num:number)=>{
     expect(lastCard().header.title.content).toContain('第 '+num+'/5 页');
@@ -108,10 +130,10 @@ it('checks owner, card selection, DM resume, read-only archive, private topic an
   await navigate('上一页',4);
   await press(button('切换主机'));
   for(const host of HOSTS.slice(1)){
-    await press(hostButton(host));
+    await msg('项目 '+host);
     expect(lastCard().header.title.content).toContain(host);
     expect(button('私聊使用').value.cmd).toBe('project.work');
-    expect(button('创建项目群')).toBeUndefined();
+    expect(button('创建项目群').value.cmd).toBe('project.open');
     const remoteChoice=button('查看项目');
     const route=routeForToken(remoteChoice.value.arg)!;
     expect(hostForRoute(route)).toBe(host);
@@ -139,7 +161,7 @@ it('checks owner, card selection, DM resume, read-only archive, private topic an
     expect(run).not.toHaveBeenCalled();
     await msg('项目');
   }
-  await press(hostButton('local'));
+  await msg('项目 本地');
   await msg('项目 2'); checkPage(2);
   await msg('项目第５页'); checkPage(5);
   await msg('/projects 1'); checkPage(1);
@@ -257,7 +279,7 @@ async function privateRemoteContext() {
     await bridge.disconnect();
     paths.appDir=saved;
   };
-  return {msg,click,first,other,owner,dm,workspaces,sessions,taskStore,localRun,run,settle,close};
+  return {msg,click,first,other,owner,dm,workspaces,sessions,taskStore,localRun,run,settle,close,projectBindings,handlers};
 }
 
 it('dispatches an owner-selected remote session or new text turn only to its own host',async()=>{
@@ -399,4 +421,330 @@ it('refuses mismatched remote system events and cancels approvals that cannot re
     expect(taskStore.latestForScope(dm)?.status).toBe('cancelled');
     expect(localRun).not.toHaveBeenCalled();
   } finally { await close(); }
+});
+
+async function privateGroupContext() {
+  const context=await privateRemoteContext();
+  const {owner,first,projectBindings,handlers,msg}=context;
+  const chatId='oc_remote', threadId='omt_group', rootId='om_root';
+  const info={chat_type:'private',chat_mode:'group',group_message_type:'thread',external:false,
+    user_count:'1',bot_count:'1',owner_id:owner,add_member_permission:'only_owner',share_card_permission:'not_allowed'};
+  await projectBindings.bindProject(first.projectKey,chatId);
+  const api=io.rawClient.im.v1;
+  api.chat={get:vi.fn(async()=>({code:0,data:info}))};
+  const get=vi.fn(async(p:any)=>({code:0,data:{items:[{
+    chat_id:chatId,message_id:p.path.message_id,root_id:rootId,thread_id:threadId,
+    ...(p.path.message_id===rootId?{sender:{sender_type:'app'},msg_type:'interactive',
+      body:{content:'新会话 · 11:22:00 当前位置：Codex 工作话题'}}:{}),
+  }]}}));
+  api.message.get=get;
+  const send=(content:string,extra:Record<string,unknown>={})=>
+    msg(content,{chatId,chatType:'group',threadId,rootId,replyToMessageId:rootId,...extra});
+  const press=(messageId:string,value:unknown,openId=owner,eventId?:string)=>
+    handlers.cardAction({messageId,chatId,operator:{openId},action:{value,tag:'button'},raw:{event_id:eventId}});
+  return {...context,chatId,threadId,rootId,scope:chatId+':'+threadId,send,press,get,info,api};
+}
+
+it('creates a private server topic and resumes it with the same cwd, om root and omt thread even without DM access',async()=>{
+  const {first,owner,dm,workspaces,sessions,taskStore,localRun,run,projectBindings,
+    chatId,threadId,rootId,scope,send,get,close}=await privateGroupContext();
+  try {
+    await send('new remote topic',{messageId:rootId,replyToMessageId:undefined,rootId:undefined});
+    await vi.waitFor(()=>expect(sessions.resumeFor(scope,first.cwd)).toBe('t-created'),{timeout:2200});
+    expect(projectBindings.findTopic(chatId,threadId)).toMatchObject({
+      chatId,topicId:threadId,rootMessageId:rootId,codexThreadId:'t-created',createdBy:owner,projectKey:first.projectKey,
+    });
+    expect(taskStore.latestForScope(scope)).toMatchObject({
+      chatId,topicId:threadId,cwd:first.cwd,projectKey:first.projectKey,createdBy:owner,codexThreadId:'t-created',
+    });
+    expect(run.mock.calls[0]?.[0]).toMatchObject({
+      cwd:first.cwd,sessionId:undefined,prompt:'new remote topic',imagePaths:[],
+    });
+    await send('reply to the topic');
+    await vi.waitFor(()=>expect(run).toHaveBeenCalledTimes(2),{timeout:2200});
+    expect(run.mock.calls[1]?.[0]).toMatchObject({cwd:first.cwd,sessionId:'t-created',prompt:'reply to the topic'});
+    expect(get).not.toHaveBeenCalled();
+    expect(io.send.mock.calls.some(([chat,,opts])=>chat===chatId && opts?.replyInThread)).toBe(true);
+    get.mockRejectedValueOnce(new Error('no thread_id'));
+    await send('resolve from root',{threadId:undefined});
+    await vi.waitFor(()=>expect(run).toHaveBeenCalledTimes(3),{timeout:2200});
+    expect(run.mock.calls[2]?.[0]).toMatchObject({sessionId:'t-created',prompt:'resolve from root'});
+    expect(workspaces.cwdFor(dm)).toBeUndefined();
+    expect(sessions.getRaw(dm)).toBeUndefined();
+    expect(localRun).not.toHaveBeenCalled();
+  } finally {await close();}
+},9000);
+
+it('keeps explicit existing bindings and legacy root bindings separate from new topics and rejects conflicts',async()=>{
+  const {first,owner,localRun,run,taskStore,projectBindings,chatId,threadId,rootId,scope,send,settle,close}=await privateGroupContext();
+  try {
+    await projectBindings.bindTopic({chatId,topicId:rootId,projectKey:first.projectKey,codexThreadId:'t-existing',createdBy:owner,updatedAt:1});
+    await send('old root binding');
+    await vi.waitFor(()=>expect(run).toHaveBeenCalledTimes(1),{timeout:2200});
+    expect(run.mock.calls[0]?.[0]).toMatchObject({sessionId:'t-existing',cwd:first.cwd});
+    await projectBindings.bindTopic({chatId,topicId:threadId,projectKey:first.projectKey,codexThreadId:'t-conflict',createdBy:owner,updatedAt:2});
+    await send('conflict');
+    await settle();
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(localRun).not.toHaveBeenCalled();
+    expect(taskStore.latestForScope(scope)?.codexThreadId).toBe('t-existing');
+  } finally {await close();}
+});
+
+it('drops unauthorized group senders, attachments, stale projects, changed members and changed sessions before dispatch',async()=>{
+  const {first,other,owner,taskStore,sessions,localRun,run,projectBindings,chatId,threadId,scope,send,info,settle,close}=await privateGroupContext();
+  try {
+    await send('fake owner',{senderId:'ou_stranger'});
+    await send('fake direct',{chatType:'p2p'});
+    await send('attachment',{resources:[{type:'image',fileKey:'file'}]});
+    await send('interactive',{rawContentType:'interactive'});
+    sessions.set(scope,'orphan',other.cwd);
+    await send('no orphan resume');
+    sessions.clear(scope);
+    await settle();
+    expect(taskStore.list()).toHaveLength(0);
+    await send('change membership while queued');
+    info.user_count='2';
+    await settle();
+    info.user_count='1';
+    await send('change project while queued');
+    refresh.mockReturnValue(false);
+    await settle();
+    refresh.mockReturnValue(true);
+    await send('rebound topic');
+    await projectBindings.bindTopic({chatId,topicId:threadId,projectKey:first.projectKey,codexThreadId:'rebound',createdBy:owner,updatedAt:1});
+    await settle();
+    await projectBindings.clearTopic(chatId,threadId);
+    await projectBindings.bindTopic({chatId,topicId:threadId,projectKey:other.projectKey,codexThreadId:'other',createdBy:owner,updatedAt:1});
+    await send('other server topic');
+    await projectBindings.clearTopic(chatId,threadId);
+    await projectBindings.bindTopic({chatId,topicId:threadId,projectKey:first.projectKey,codexThreadId:'other',createdBy:'ou_stranger',updatedAt:1});
+    await send('wrong creator');
+    await settle();
+    expect(taskStore.list()).toHaveLength(0);
+    expect(localRun).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+  } finally {await close();}
+},9000);
+
+it('accepts approvals and stop only from the current owner, task card, project and topic',async()=>{
+  const {first,owner,taskStore,localRun,chatId,threadId,rootId,scope,send,press,get,info,api,close}=await privateGroupContext();
+  let release!:()=>void;
+  const block=new Promise<void>(resolve=>{release=resolve;});
+  const stop=vi.fn(async()=>{release();});
+  const submitPrompt=vi.fn(async()=>true);
+  const respondToUi=vi.fn(()=>true);
+  const create=vi.fn(async()=>({data:{card_id:'card_ui'}}));
+  const reply=vi.fn(async()=>({data:{message_id:'om_ui'}}));
+  io.rawClient.cardkit={v1:{card:{create,update:vi.fn(async()=>({code:0}))}}};
+  api.message.reply=reply;
+  routeAgent.mockImplementationOnce(()=>({run:()=>({
+    events:(async function*(){
+      yield {type:'system',sessionId:'t-active',cwd:first.cwd};
+      yield {type:'ui_request',request:{id:'r',method:'approval',title:'confirm',message:'check',decisions:['accept','decline']}};
+      await block;
+      yield {type:'done'};
+    })(),stop,submitPrompt,respondToUi,waitForExit:async()=>true,
+  })}));
+  try {
+    await send('start task');
+    await vi.waitFor(()=>expect(reply).toHaveBeenCalled(),{timeout:2200});
+    expect(reply).toHaveBeenCalledWith(expect.objectContaining({data:expect.objectContaining({reply_in_thread:true})}));
+    const task=taskStore.latestForScope(scope)!;
+    const approve={__omp_ui:true,scope,requestId:'r',method:'approval',action:'accept'};
+    const halt={cmd:'task.stop',arg:task.taskId};
+    await press('om_ui',approve,'ou_stranger');
+    await press('om_other',approve);
+    await press('om_ui',{...approve,scope:chatId+':'+rootId});
+    await press('om_ui',{...approve,requestId:'stale'});
+    get.mockResolvedValueOnce({code:0,data:{items:[{chat_id:chatId,message_id:'om_ui',root_id:'om_other',thread_id:'omt_other'}]}});
+    await press('om_ui',approve);
+    info.user_count='2';
+    await press('om_ui',approve);
+    info.user_count='1';
+    expect(respondToUi).not.toHaveBeenCalled();
+    get.mockResolvedValueOnce({code:0,data:{items:[{chat_id:chatId,message_id:'om_ui',root_id:rootId,thread_id:''}]}});
+    await press('om_ui',approve,owner,'first');
+    await press('om_ui',approve,owner,'first');
+    await press('om_ui',approve,owner,'second');
+    expect(respondToUi).toHaveBeenCalledTimes(1);
+    expect(respondToUi).toHaveBeenCalledWith('r',{decision:'accept'});
+    taskStore.update(task.taskId,{status:'running'});
+    await send('! one correction');
+    expect(submitPrompt).toHaveBeenCalledWith('steer','! one correction',undefined,undefined);
+    await send('! wrong scope',{threadId:'omt_wrong',rootId:'om_wrong'});
+    expect(submitPrompt).toHaveBeenCalledTimes(1);
+    await press('om_progress',{cmd:'stop'});
+    await press('om_progress',{...halt,arg:'stale'});
+    get.mockResolvedValueOnce({code:0,data:{items:[{chat_id:chatId,message_id:'om_progress',root_id:'om_other',thread_id:'omt_other'}]}});
+    await press('om_progress',halt);
+    expect(stop).not.toHaveBeenCalled();
+    await press('om_progress',halt);
+    await vi.waitFor(()=>expect(stop).toHaveBeenCalled());
+    expect(task.topicId).toBe(threadId);
+    expect(localRun).not.toHaveBeenCalled();
+  } finally {release();await close();}
+});
+
+it('permits repeat navigation while retaining long-lived SDK deduplication for IMs, approvals and task stops',async()=>{
+  const opts={namespace:'channel:seen'};
+  const prefix='card:om_msg:ou_me:button|||';
+  const nav=[prefix+'{"cmd":"sessions"}',prefix+'{"cmd":"sessions.page","arg":"1"}',
+    prefix+'{"cmd":"new"}',prefix+'{"cmd":"remote.action","arg":"token new"}',
+    prefix+'{"cmd":"panel.work"}',prefix+'{"cmd":"panel.preview"}',
+    'card:om_msg:ou_me:select_static|panel_host|rev:host|""'];
+  const blocked=['om_msg',prefix+'{"cmd":"panel.group"}',prefix+'{"cmd":"task.stop","arg":"running"}',prefix+'{"__omp_ui":true,"action":"accept"}'];
+  vi.useFakeTimers();
+  try {
+    for (const key of [...nav,...blocked]) {
+      await channelCache.set(key,'1',Date.now()+750,opts);
+      expect(await channelCache.get(key,opts)).toBe('1');
+    }
+    vi.advanceTimersByTime(1_000);
+    for (const key of nav) expect(await channelCache.get(key,opts)).toBeUndefined();
+    for (const key of blocked) expect(await channelCache.get(key,opts)).toBe('1');
+  } finally {vi.useRealTimers();}
+});
+
+it('opens the real remote session picker action, binds its new group topic, and resumes the selected server session',async()=>{
+  const {send,press,first,dm,scope,threadId,chatId,projectBindings,workspaces,sessions,localRun,run,get,close}=await privateGroupContext();
+  try {
+    get.mockImplementation(async({path:{message_id}}:any)=>({code:0,data:{items:[{
+      chat_id:chatId,message_id,root_id:'',thread_id:message_id==='om_home'?'omt_home':threadId,
+    }]}}));
+    await press('om_home',{cmd:'sessions'},undefined,'click-one');
+    const firstCount=io.send.mock.calls.length;
+    expect(firstCount).toBeGreaterThan(0);
+    await press('om_home',{cmd:'sessions'},undefined,'click-one');
+    expect(io.send.mock.calls.length).toBe(firstCount);
+    await press('om_home',{cmd:'sessions'},undefined,'click-two');
+    expect(io.send.mock.calls.length).toBe(firstCount+1);
+    const picker=io.send.mock.calls.at(-1)?.[1]?.card;
+    const menuId=(await io.send.mock.results.at(-1)?.value).messageId;
+    const resume=picker.elements.flatMap((item:any)=>item.actions??[])
+      .find((button:any)=>button.text?.content==='继续此会话').value;
+    expect(resume).toMatchObject({cmd:'remote.action',arg:routeToken(first.cwd)+' session.open t-remote'});
+    await press(menuId,resume);
+    const topic=projectBindings.findTopic(chatId,threadId);
+    expect(topic).toMatchObject({codexThreadId:'t-remote',projectKey:first.projectKey,rootMessageId:expect.any(String)});
+    await send('continue this task',{rootId:topic!.rootMessageId,replyToMessageId:topic!.rootMessageId});
+    await vi.waitFor(()=>expect(sessions.resumeFor(scope,first.cwd)).toBe('t-remote'),{timeout:2200});
+    expect(run.mock.calls[0]?.[0]).toMatchObject({cwd:first.cwd,sessionId:'t-remote',prompt:'continue this task'});
+    expect(workspaces.remoteEnabled(dm,first.cwd)).toBe(false);
+    expect(localRun).not.toHaveBeenCalled();
+  } finally {await close();}
+});
+
+it('never queues idle remote steering or drops a pending request when a status command completes',async()=>{
+  const {msg,first,run,taskStore,settle,close}=await privateRemoteContext();
+  try {
+    await msg('项目 '+first.hostId);
+    await msg('/use 1');
+    await msg('  ! idle correction');
+    await settle();
+    expect(taskStore.list()).toHaveLength(0);
+    await msg('keep this request');
+    await msg('/status');
+    await vi.waitFor(()=>expect(run).toHaveBeenCalledTimes(1),{timeout:2200});
+    expect(run.mock.calls[0]?.[0]?.prompt).toBe('keep this request');
+  } finally {await close();}
+});
+
+it('does not replay idle, refused or stale local steering as a fresh task',async()=>{
+  const {msg,localRun,taskStore,dm,workspaces,sessions,settle,close}=await privateRemoteContext();
+  const cwd=PROJECT_ROOTS[0]!;
+  let release!:()=>void;
+  const block=new Promise<void>(resolve=>{release=resolve;});
+  const submitPrompt=vi.fn(async()=>false);
+  localRun.mockImplementation(()=>({
+    events:(async function*(){yield {type:'system',sessionId:'s-local',cwd};await block;yield {type:'done'};})(),
+    stop:vi.fn(async()=>release()),submitPrompt,waitForExit:async()=>true,
+  }));
+  try {
+    workspaces.setCwd(dm,cwd);
+    await msg('! idle correction');
+    await settle();
+    expect(localRun).not.toHaveBeenCalled();
+    await msg('start');
+    await vi.waitFor(()=>expect(sessions.resumeFor(dm,cwd)).toBe('s-local'),{timeout:2200});
+    const task=taskStore.latestForScope(dm)!;
+    await msg('! refused');
+    expect(submitPrompt).toHaveBeenCalledTimes(1);
+    expect(io.send.mock.calls.at(-1)?.[1]?.markdown).toContain('暂时不能接收');
+    const stale=msg('! stale');
+    const latest=vi.spyOn(taskStore,'latestForScope').mockReturnValue({...task,taskId:'task_changed'});
+    await stale;
+    latest.mockRestore();
+    expect(submitPrompt).toHaveBeenCalledTimes(1);
+    release();
+    await vi.waitFor(()=>expect(taskStore.get(task.taskId)?.status).toBe('succeeded'));
+    await settle();
+    expect(localRun).toHaveBeenCalledTimes(1);
+    expect(taskStore.list()).toHaveLength(1);
+  } finally {release();await close();}
+});
+
+it('stops a flushed group request waiting for a pool slot before it reaches a server',async()=>{
+  const {send,msg,localRun,run,dm,workspaces,sessions,settle,close}=await privateGroupContext();
+  const cwd=PROJECT_ROOTS[0]!;
+  let release!:()=>void;
+  const block=new Promise<void>(resolve=>{release=resolve;});
+  localRun.mockImplementation(()=>({
+    events:(async function*(){yield {type:'system',sessionId:'s-blocked',cwd};await block;yield {type:'done'};})(),
+    stop:vi.fn(async()=>release()),waitForExit:async()=>true,
+  }));
+  try {
+    workspaces.setCwd(dm,cwd);
+    await msg('occupy the only slot');
+    await vi.waitFor(()=>expect(sessions.resumeFor(dm,cwd)).toBe('s-blocked'),{timeout:2200});
+    await send('do not start this request');
+    await settle();
+    await send('/stop');
+    release();
+    await settle();
+    expect(run).not.toHaveBeenCalled();
+    await send('now a fresh request');
+    await vi.waitFor(()=>expect(run).toHaveBeenCalledTimes(1),{timeout:2200});
+    expect(run.mock.calls[0]?.[0].prompt).toBe('now a fresh request');
+  } finally {release();await close();}
+},8500);
+
+it('cancels an undeliverable local DM approval and informs the owner',async()=>{
+  const {msg,localRun,dm,workspaces,taskStore,close}=await privateRemoteContext();
+  const cwd=PROJECT_ROOTS[0]!;
+  const stop=vi.fn(async()=>{});
+  const respondToUi=vi.fn(()=>false);
+  localRun.mockImplementation(()=>({
+    events:(async function*(){
+      yield {type:'system',sessionId:'s-local',cwd};
+      yield {type:'ui_request',request:{id:'approve',method:'approval',title:'confirm',message:'check',decisions:['accept','decline']}};
+      yield {type:'done'};
+    })(),stop,respondToUi,waitForExit:async()=>true,
+  }));
+  try {
+    workspaces.setCwd(dm,cwd);
+    await msg('local approval');
+    await vi.waitFor(()=>expect(taskStore.latestForScope(dm)?.status).toBe('cancelled'),{timeout:2200});
+    expect(stop).toHaveBeenCalled();
+    expect(respondToUi).toHaveBeenCalledWith('approve',{cancelled:true});
+    expect(JSON.stringify(io.send.mock.calls)).toContain('未能送达审批');
+  } finally {await close();}
+});
+
+it('does not start a task from an accidental reply to a group menu or a lost root',async()=>{
+  const {api,chatId,rootId,threadId,send,run,localRun,taskStore,settle,close}=await privateGroupContext();
+  try {
+    api.message.get.mockResolvedValueOnce({code:0,data:{items:[{
+      chat_id:chatId,message_id:rootId,thread_id:threadId,sender:{sender_type:'app'},
+      msg_type:'interactive',body:{content:'项目工作台 · 查看会话'},
+    }]}});
+    await send('accidental reply');
+    expect(io.send.mock.calls.at(-1)?.[1]?.markdown).toContain('未启动任务');
+    api.message.get.mockRejectedValueOnce(new Error('root unavailable'));
+    await send('unknown topic');
+    await settle();
+    expect(taskStore.list()).toHaveLength(0);
+    expect(run).not.toHaveBeenCalled();
+    expect(localRun).not.toHaveBeenCalled();
+  } finally {await close();}
 });

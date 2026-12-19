@@ -14,6 +14,7 @@ import { HOSTS, routeToken, hostForRoute, remoteProjects, refreshRemoteProjects 
 import { agentForRoute } from '../agent/codex/for-route';
 import { JsonTaskStore } from '../task/store';
 import { showRemoteProject } from '../project/remote-view';
+import { syncTitles } from '../project/remote-sync';
 import { personalPreferences, PROJECT_ROOTS } from '../private-test';
 import { SessionSyncManager } from '../session/sync';
 
@@ -22,6 +23,7 @@ vi.mock('../project/routes', async original => ({
   ...await original<object>(), refreshRemoteProjects: vi.fn(() => true),
 }));
 vi.mock('../project/remote-view', () => ({ showRemoteProject: vi.fn() }));
+vi.mock('../project/remote-sync', () => ({ syncTitles: vi.fn(async () => ({ status: 'unavailable' })) }));
 
 const project: Project = {
   projectKey: 'local::/tmp/demo',
@@ -313,7 +315,7 @@ describe('owner-only project and history controls', () => {
     const {ctx, text, send} = await setup();
     await text('项目');
     expect(JSON.stringify(send.mock.calls[0])).toContain('选择主机');
-    expect(JSON.stringify(send.mock.calls[0])).not.toContain('second project');
+    expect(JSON.stringify(send.mock.calls[0])).toContain('select_static');
     await text('项目 本地');
     expect(JSON.stringify(send.mock.calls[1])).toContain('1. second project');
     await text('/use 1');
@@ -334,6 +336,41 @@ describe('owner-only project and history controls', () => {
     expect(ctx.sessions.resumeFor(ctx.scope, alpha.cwd)).toBe('t1');
     await text('/new');
     expect(ctx.sessions.getRaw(ctx.scope)).toBeUndefined();
+  });
+  it('does not let an old local new-session button change another DM project', async()=>{
+    const {ctx,text,click,send}=await setup();
+    await text('/use first project');
+    const menu=send.mock.calls.at(-1)![1].card;
+    const newSession=menu.elements.flatMap((e:any)=>e.actions??[]).find((b:any)=>b.value.cmd==='new');
+    expect(newSession.value.route).toBe(routeToken(alpha.cwd));
+    await text('/use second project');
+    await text('/resume 1');
+    expect(ctx.sessions.resumeFor(ctx.scope,beta.cwd)).toBe('t2');
+    ctx.cardRoute=newSession.value.route;
+    await click('new');
+    expect(ctx.sessions.resumeFor(ctx.scope,beta.cwd)).toBe('t2');
+    ctx.cardRoute=undefined;
+    await click('new');
+    expect(ctx.sessions.resumeFor(ctx.scope,beta.cwd)).toBe('t2');
+    ctx.cardRoute=routeToken(beta.cwd);
+    await click('new');
+    expect(ctx.sessions.resumeFor(ctx.scope,beta.cwd)).toBeUndefined();
+  });
+  it('requires an explicit project choice after the pinned panel falls behind a host switch',async()=>{
+    const {ctx,text,click,send,updateCard,create}=await setup();
+    await text('项目');
+    const panel=send.mock.calls.at(-1)![1].card;
+    const select=panel.body.elements.find((e:any)=>e.name==='panel_project');
+    const value=select.options[0].value;
+    await click('panel','project '+value);
+    const chosen=updateCard.mock.calls.at(-1)![1];
+    const btn=chosen.body.elements.flatMap((e:any)=>e.columns??[]).map((c:any)=>c.elements[0])
+      .find((b:any)=>b.text?.content==='创建项目群');
+    expect(btn.confirm.title.content).toContain('私人项目群');
+    ctx.workspaces.selectHost(ctx.scope,HOSTS[1]!);
+    await click('panel','group '+btn.behaviors[0].value.arg);
+    expect(create).not.toHaveBeenCalled();
+    expect(JSON.stringify(updateCard.mock.calls.at(-1))).toContain('主机已切换');
   });
   it('updates a changed host menu in place and stops after leaving it',async()=>{
     const {ctx, text, updateCard}=await setup();
@@ -393,7 +430,7 @@ describe('owner-only project and history controls', () => {
     expect(menu).toContain('查看项目');
     expect(menu).toContain('私聊使用');
     expect(menu).toContain('project.work');
-    expect(menu).not.toContain('创建项目群');
+    expect(menu).toContain('创建项目群');
     await click('project','work '+routeToken(second.cwd));
     await click('project','open 1');
     await click('projects','page local 0');
@@ -498,17 +535,17 @@ describe('owner-only project and history controls', () => {
     expect(ctx.workspaces.remoteGrant(ctx.scope,first.cwd)).toBe(bound);
   });
 
-  it('rejects changes from anyone except the owner and never dispatches remote group or maintenance operations',async()=>{
+  it('rejects group creation by non-owners and unsupported remote maintenance operations',async()=>{
     const {ctx,text,click,create,first,adapter,list} = await setupRemote();
     await text('项目 '+first.hostId);
     ctx.msg.senderId='ou_other';
+    await click('project','open '+routeToken(first.cwd));
     await click('project','work '+routeToken(first.cwd));
     await text('/use 1');
     expect(ctx.workspaces.cwdFor(ctx.scope)).toBeUndefined();
     expect(list).not.toHaveBeenCalled();
     ctx.msg.senderId=owner;
     await click('project','use '+routeToken(first.cwd));
-    await click('project','open '+routeToken(first.cwd));
     await text('/archived');
     await text('/session open t1');
     await text('/reset');
@@ -616,6 +653,173 @@ describe('owner-only project and history controls', () => {
     expect(ctx.controls.cfg.preferences).toEqual(personalPreferences(owner));
     expect(create).not.toHaveBeenCalled();
   });
+  function inProjectGroup(ctx: CommandContext, threadId = 'menu-topic') {
+    ctx.msg.chatType = 'group';
+    ctx.msg.chatId = 'oc_private';
+    ctx.msg.threadId = threadId;
+    ctx.chatMode = 'group';
+    ctx.scope = ctx.msg.chatId + ':' + threadId;
+  }
+
+  it('posts local history, pagination, details and new topics as top-level cards, leaving the workbench intact', async () => {
+    const {ctx, text, click, send, updateCard, bindings} = await setup();
+    await click('project', 'open 1');
+    inProjectGroup(ctx);
+    ctx.agent.listSessions = async () => [...history, ...Array.from({length: 6}, (_, i) => ({
+      ...history[0]!, threadId: 'extra-' + i, name: 'extra ' + i, updatedAt: 0,
+    }))];
+    send.mockClear();
+    updateCard.mockClear();
+    await text('工作台');
+    expect(JSON.stringify(send.mock.calls.at(-1))).toContain('新建话题');
+    await text('会话');
+    const groupMenu=JSON.stringify(send.mock.calls.at(-1));
+    expect(groupMenu).toContain('alpha session');
+    expect(groupMenu).toContain('下一页');
+    expect(groupMenu.indexOf('下一页')).toBeLessThan(groupMenu.indexOf('alpha session'));
+    await click('sessions', 'page 1');
+    expect(JSON.stringify(send.mock.calls.at(-1))).toContain('第 2/2 页');
+    await click('sessions', 'page 0');
+    await click('session', 'detail t1');
+    expect(JSON.stringify(send.mock.calls.at(-1))).toContain('继续此会话');
+    await click('new');
+    expect(JSON.stringify(send.mock.calls.at(-1))).toContain('新会话');
+    await click('session', 'open t1');
+    expect(bindings.findTopic('oc_private', 'topic')).toMatchObject({
+      codexThreadId: 't1', rootMessageId: 'sent', createdBy: owner,
+    });
+    expect(send.mock.calls).toHaveLength(7);
+    for (const call of send.mock.calls)
+      expect(call).toEqual(['oc_private', {card: expect.any(Object)}]);
+    expect(updateCard).not.toHaveBeenCalled();
+    await click('session', 'open t1');
+    expect(send).toHaveBeenCalledWith('oc_private', expect.objectContaining({markdown: expect.stringContaining('已定位')}),
+      {replyTo:'sent', replyInThread:true});
+    expect(bindings.topicsForProject(alpha.projectKey)).toHaveLength(1);
+  });
+
+  it('opens one verified remote group, filters by route and reuses a thread ID from another host safely', async () => {
+    const {ctx,text,click,first,second,bindings,send,updateCard,create,list,read,localList,view} = await setupRemote();
+    const token = routeToken(first.cwd);
+    await text('项目 ' + first.hostId);
+    await click('project', 'open ' + token);
+    await click('project', 'open ' + token);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0]?.[0].data).toMatchObject({
+      name: expect.stringContaining(first.hostId!), owner_id:owner, external:false, chat_type:'private',
+      group_message_type:'thread', user_id_list:[owner],
+    });
+    expect(bindings.findProjectByChat('oc_private')).toMatchObject(first);
+    expect(JSON.stringify(updateCard.mock.calls)).toContain('openChatId=oc_private');
+    await text('项目 本地');
+    await bindings.bindTopic({chatId:'chat-local',topicId:'local-topic',projectKey:alpha.projectKey,
+      codexThreadId:'t1',createdBy:owner,updatedAt:1});
+    inProjectGroup(ctx);
+    send.mockClear();
+    updateCard.mockClear();
+    await click('sessions');
+    const menu = JSON.stringify(send.mock.calls.at(-1));
+    expect(menu).toContain('server session ' + first.hostId);
+    expect(menu).not.toContain('server session ' + second.hostId);
+    expect(menu).not.toContain('archived session');
+    expect(menu).not.toContain('切换主机');
+    expect(menu).toContain(token + ' session.open t1');
+    expect(list).toHaveBeenCalledWith(first.cwd);
+    await click('remote', 'action ' + routeToken(second.cwd) + ' session.open t1');
+    await click('session', 'open t1');
+    expect(bindings.topicsForProject(first.projectKey)).toHaveLength(0);
+    await click('remote', 'action ' + token + ' session.detail t1');
+    expect(read).toHaveBeenCalledWith('t1');
+    expect(JSON.stringify(send.mock.calls.at(-1))).toContain(token + ' session.open t1');
+    await click('remote', 'action ' + token + ' session.open t1');
+    expect(bindings.findTopic('oc_private','topic')).toMatchObject({
+      codexThreadId:'t1',projectKey:first.projectKey,createdBy:owner,rootMessageId:'sent',
+    });
+    const topic = JSON.stringify(send.mock.calls.at(-1));
+    expect(topic).toContain('会话保存在服务器端');
+    expect(topic).not.toContain('本机 Codex');
+    expect(topic).toContain(token + ' sync.auto');
+    inProjectGroup(ctx, 'topic');
+    await click('remote', 'action ' + token + ' status');
+    expect(JSON.stringify(send.mock.calls.at(-1))).toContain('server session ' + first.hostId);
+    await click('remote', 'action ' + token + ' sync');
+    expect(send.mock.calls.at(-1)?.[2]).toMatchObject({replyInThread:true});
+    await click('new');
+    expect(JSON.stringify(send.mock.calls.at(-1))).toContain('新会话');
+    await text('新建话题');
+    expect(send.mock.calls.at(-1)).toEqual(['oc_private', {card: expect.any(Object)}]);
+    expect(updateCard).not.toHaveBeenCalled();
+    expect(ctx.workspaces.remoteEnabled(ctx.scope,first.cwd)).toBe(false);
+    expect(ctx.workspaces.remoteEnabled('chat-dm',first.cwd)).toBe(false);
+    expect(localList).not.toHaveBeenCalled();
+    expect(view).not.toHaveBeenCalled();
+  });
+
+  it('blocks unapproved, stale, unbound and foreign remote group requests without contacting the local agent', async () => {
+    const {ctx,text,click,first,bindings,list,send,localList,create} = await setupRemote();
+    const token = routeToken(first.cwd);
+    await text('项目 ' + first.hostId);
+    vi.mocked(agentForRoute).mockReturnValueOnce(ctx.agent);
+    await click('project','open ' + token);
+    expect(create).not.toHaveBeenCalled();
+    await click('project','open ' + token);
+    inProjectGroup(ctx);
+    send.mockClear();
+    ctx.msg.senderId = 'ou_other';
+    await click('sessions');
+    ctx.msg.senderId = owner;
+    ctx.msg.chatId = 'forged-chat';
+    await click('sessions');
+    expect(send).not.toHaveBeenCalled();
+    inProjectGroup(ctx);
+    vi.mocked(refreshRemoteProjects).mockReturnValueOnce(false);
+    await click('sessions');
+    expect(bindings.topicsForProject(first.projectKey)).toHaveLength(0);
+    expect(list).not.toHaveBeenCalled();
+    expect(localList).not.toHaveBeenCalled();
+  });
+
+  it('shows only a title preview for offline group sessions, never executable cached entries', async () => {
+    const {ctx,text,click,first,send,list,localList,bindings} = await setupRemote();
+    await text('项目 ' + first.hostId);
+    await click('project','open ' + routeToken(first.cwd));
+    inProjectGroup(ctx);
+    list.mockRejectedValue(new Error('SSH failure with private details'));
+    vi.mocked(syncTitles).mockResolvedValueOnce({status:'offline',titles:{
+      items:['last session'],asOf:new Date().toISOString(),more:false,
+    }});
+    await text('会话');
+    const card = JSON.stringify(send.mock.calls.at(-1));
+    expect(card).toContain('last session');
+    expect(card).toContain('仅供预览');
+    expect(card).not.toContain('private details');
+    expect(card).not.toContain('session.open');
+    await text('/new');
+    await text('/resume 1');
+    expect(bindings.topicsForProject(first.projectKey)).toHaveLength(0);
+    expect(localList).not.toHaveBeenCalled();
+  });
+
+  it('only stops the current group task from its verified topic', async () => {
+    const {ctx,text,click,first,send} = await setupRemote();
+    await text('项目 ' + first.hostId);
+    await click('project', 'open ' + routeToken(first.cwd));
+    inProjectGroup(ctx);
+    ctx.taskStore = new JsonTaskStore(join(await mkdtemp(join(tmpdir(),'group-task-')), 'tasks.json'));
+    const task = ctx.taskStore.create({chatId:'oc_private',scope:'oc_private:job',cwd:first.cwd,
+      createdBy:owner,sourceMessageId:'in',title:'example',topicId:'job',projectKey:first.projectKey});
+    const stop = vi.spyOn(ctx.activeRuns, 'interrupt').mockReturnValue(true);
+    await text('任务');
+    expect(JSON.stringify(send.mock.calls.at(-1))).toContain('example');
+    expect(JSON.stringify(send.mock.calls.at(-1))).not.toContain('task.stop');
+    await click('task','stop '+task.taskId);
+    expect(stop).not.toHaveBeenCalled();
+    inProjectGroup(ctx, 'job');
+    await click('task','stop '+task.taskId);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(stop).toHaveBeenCalledWith('oc_private:job');
+  });
+
   it('shares no messages with unverified groups and leaves DM functionality intact', async () => {
     const {ctx,bindings,click,send,get,updateCard} = await setup();
     get.mockResolvedValue({code:0,data:{user_count:'2'}});

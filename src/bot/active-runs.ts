@@ -9,8 +9,24 @@ export interface RunHandle {
 
 export class ActiveRuns {
   private readonly handles = new Map<string, RunHandle>();
+  private readonly starts = new Map<string, AbortController>();
+
+  // Flushing a queue can wait on a pool slot and several network reads.
+  // Keep that work stoppable without advertising a steerable process.
+  starting(scope: string): {signal: AbortSignal; done: () => void} {
+    this.starts.get(scope)?.abort();
+    const start = new AbortController();
+    this.starts.set(scope, start);
+    return {
+      signal: start.signal,
+      done: () => {
+        if (this.starts.get(scope) === start) this.starts.delete(scope);
+      },
+    };
+  }
 
   register(chatId: string, run: AgentRun): RunHandle {
+    this.starts.delete(chatId);
     const handle: RunHandle = { run, interrupted: false, pendingUiRequests: new Set() };
     this.handles.set(chatId, handle);
     return handle;
@@ -31,8 +47,11 @@ export class ActiveRuns {
    * generator exits on its own as the subprocess dies.
    */
   interrupt(chatId: string): boolean {
+    const start = this.starts.get(chatId);
+    this.starts.delete(chatId);
+    start?.abort();
     const h = this.handles.get(chatId);
-    if (!h) return false;
+    if (!h) return !!start;
     h.interrupted = true;
     this.handles.delete(chatId);
     void h.run.stop().catch(() => {
@@ -61,6 +80,8 @@ export class ActiveRuns {
   }
 
   async stopAll(): Promise<void> {
+    for (const start of this.starts.values()) start.abort();
+    this.starts.clear();
     const all = [...this.handles.values()];
     this.handles.clear();
     for (const h of all) h.interrupted = true;

@@ -58,3 +58,31 @@ describe('ActiveRuns OMP UI routing', () => {
     expect(prompts).toEqual([{ kind: 'follow_up', message: 'next', imagePaths: ['a.png'], additionalContext }]);
   });
 });
+
+describe('cancelling a batch during startup', () => {
+  it('keeps startup cancellable by scope without exposing it as an active run', async () => {
+    const runs = new ActiveRuns();
+    const first = runs.starting('a');
+    const other = runs.starting('b');
+    expect(runs.has('a')).toBe(false);
+    expect(runs.interrupt('a')).toBe(true);
+    expect(first.signal.aborted).toBe(true);
+    expect(other.signal.aborted).toBe(false);
+    expect(runs.interrupt('a')).toBe(false);
+    const next = runs.starting('a');
+    first.done();
+    await runs.stopAll();
+    expect(next.signal.aborted).toBe(true);
+    expect(other.signal.aborted).toBe(true);
+  });
+  it('clears startup on registration or early return', () => {
+    const runs = new ActiveRuns();
+    runs.starting('a').done();
+    expect(runs.interrupt('a')).toBe(false);
+    const next = runs.starting('a');
+    runs.register('a',{events:emptyEvents(),stop:async()=>{},waitForExit:async()=>true});
+    expect(runs.interrupt('a')).toBe(true);
+    expect(next.signal.aborted).toBe(false);
+    expect(runs.interrupt('a')).toBe(false);
+  });
+});

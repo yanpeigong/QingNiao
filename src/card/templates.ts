@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { projectDisplayName, projectLocation, type ProjectLocation } from '../project/display';
 import type { SessionDetail } from '../project/types';
 import type { TaskRecord } from '../task/types';
@@ -89,19 +90,19 @@ export interface ProjectWelcomeInfo extends ProjectLocation {
 
 export function projectWelcomeCard(info: ProjectWelcomeInfo): object {
   const guidance = info.kind === 'feishu-assistant'
-    ? '在新话题中直接安排飞书工作。Bridge 会把当前来源注入 Codex；Codex 使用本机飞书 Skills / CLI 完成聊天、文档和项目协作。'
-    : '点击飞书的“新建话题”，发送第一条需求，即可自动创建独立的 Codex 会话。';
-  return shell('项目工作台', [
-    divMd(`项目：**${escapeMd(projectDisplayName(info))}**\n当前位置：项目群\n\n${guidance}\n\n需要恢复历史对话时，再查看会话列表。`),
+    ? '可用本机飞书 Skills / CLI 处理聊天、文档和项目协作。'
+    : '继续已有会话或新建话题，在对应的话题内回复需求。';
+  const revision = randomBytes(6).toString('hex');
+  return shell('项目工作台 · ' + projectDisplayName(info), [
+    divMd(guidance),
     actions([
-      { text: '查看会话', value: { cmd: 'sessions' }, style: 'primary' },
-      { text: '查看任务', value: { cmd: 'tasks' } },
-      { text: '项目状态', value: { cmd: 'project.status' } },
+      { text: '查看会话', value: { cmd: 'sessions', revision }, style: 'primary' },
+      { text: '新建话题', value: { cmd: 'new', revision } },
     ]),
     actions([
-      { text: '刷新会话', value: { cmd: 'sessions' } },
-      { text: '切换项目', value: { cmd: 'projects' } },
-      { text: '使用说明', value: { cmd: 'help' } },
+      { text: '查看任务', value: { cmd: 'tasks', revision } },
+      { text: '项目状态', value: { cmd: 'status', revision } },
+      { text: '使用说明', value: { cmd: 'help', revision } },
     ]),
   ]);
 }
@@ -237,10 +238,10 @@ function taskProjectLabel(task: TaskRecord): string {
   return projectDisplayName({name:task.projectName, projectKey:task.projectKey});
 }
 
-export function tasksCard(tasks: TaskRecord[]): object {
+export function tasksCard(tasks: TaskRecord[], mode: 'default' | 'privateGroup' | 'privateDM' = 'default'): object {
   const elements: object[] = [
     divMd(tasks.length > 0
-      ? '最近任务。这里只显示关键状态，进入原话题查看完整过程。'
+      ? mode === 'privateGroup' ? '进入原话题查看过程、审批或停止任务。' : '最近任务。这里只显示关键状态，进入原话题查看完整过程。'
       : '还没有可查看的任务。'),
   ];
   for (const task of tasks) {
@@ -255,19 +256,19 @@ export function tasksCard(tasks: TaskRecord[]): object {
     elements.push(HR, divMd(detail));
     elements.push(actions([
       { text: '查看详情', value: { cmd: 'task.detail', arg: task.taskId }, style: 'primary' },
-      ...(isTaskActive(task.status)
+      ...(mode !== 'privateGroup' && isTaskActive(task.status)
         ? [{ text: '停止任务', value: { cmd: 'task.stop', arg: task.taskId }, style: 'danger' as const }]
         : []),
     ]));
   }
   elements.push(HR, actions([
     { text: '刷新任务', value: { cmd: 'tasks' }, style: 'primary' },
-    { text: '任务模板', value: { cmd: 'preset' } },
+    ...(mode === 'default' ? [{ text: '任务模板', value: { cmd: 'preset' } }] : []),
   ]));
   return shell('Codex 任务', elements);
 }
 
-export function taskDetailCard(task: TaskRecord): object {
+export function taskDetailCard(task: TaskRecord, canStop = true): object {
   const evidence = [
     `工具：${task.toolCount} 次${task.failedToolCount ? `，失败 ${task.failedToolCount} 次` : ''}`,
     `测试：${task.testCount ? `${task.testCount} 次${task.failedTestCount ? `，失败 ${task.failedTestCount} 次` : ''}` : '未识别'}`,
@@ -289,7 +290,7 @@ export function taskDetailCard(task: TaskRecord): object {
   const buttons: ButtonSpec[] = [
     { text: '返回任务', value: { cmd: 'tasks' }, style: 'primary' },
   ];
-  if (isTaskActive(task.status)) {
+  if (canStop && isTaskActive(task.status)) {
     buttons.unshift({ text: '停止任务', value: { cmd: 'task.stop', arg: task.taskId }, style: 'danger' });
   }
   elements.push(HR, actions(buttons));
@@ -346,18 +347,17 @@ export function topicWelcomeCard(projectName: string, sessionTitle: string, cwd:
   const displayProjectName = cleanTopicPart(projectName, '未命名项目');
   const displaySessionTitle = cleanTopicPart(sessionTitle, '新会话');
   return shell(topicTitle(displayProjectName, displaySessionTitle), [
-    divMd(`项目：**${escapeMd(displayProjectName)}**${location ? ' ' + escapeMd(location) : ''}\n会话：**${escapeMd(displaySessionTitle)}**\n\n现在可以直接在这个话题中输入中文需求。`),
-    divMd('当前位置：Codex 工作话题。这里用于实际编程对话，之后直接发送需求即可。'),
-    divMd('会话会保存到本机 Codex。桌面端侧栏若暂未出现，请切换为按时间排序或重启桌面端；这不影响在飞书继续使用。'),
+    divMd((location ? escapeMd(location) + ' · ' : '') + '当前位置：Codex 工作话题。回复本话题即可发送需求。'),
+    divMd(cwd.startsWith('ssh://')
+      ? '会话保存在服务器端的 Codex 中。请使用文字发送任务。'
+      : '会话会保存到本机 Codex。桌面端未显示时，请切换为按时间排序。'),
     actions([
       { text: '刷新进度', value: { cmd: 'sync' }, style: 'primary' },
-    ]),
-    actions([
       { text: '切换会话', value: { cmd: 'sessions' } },
+      { text: '查看任务', value: { cmd: 'tasks' } },
     ]),
     actions([
       { text: '查看状态', value: { cmd: 'status' } },
-      { text: '查看任务', value: { cmd: 'tasks' } },
       { text: '开启自动刷新', value: { cmd: 'sync.auto' } },
       { text: '使用说明', value: { cmd: 'help' } },
     ]),

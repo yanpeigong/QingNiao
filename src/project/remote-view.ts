@@ -61,7 +61,10 @@ export async function showRemoteProject(ctx:CommandContext,project:Project,args=
     if(showList || !rows.length) nav.push(pageBtn(page,'立即刷新'));
     const enabled=ctx.workspaces.remoteEnabled?.(chat,project.cwd);
     meta.push((enabled?'已启用私聊任务':'只读')+' · 每 15 秒检查'+(Number.isFinite(view.until)?'至 '+clock(view.until):'，发 /sync stop 停止'));
-    if(result.status==='live') nav.push({text:'私聊使用',value:{revision,cmd:'project.work',arg:id}});
+    if(result.status==='live') nav.push(
+      {text:'查看历史会话',value:{revision,cmd:'remote.action',arg:id+' sessions.history'}},
+      {text:'私聊使用',value:{revision,cmd:'project.work',arg:id}},
+    );
     nav.push(back,hosts);
     // Split navigation into a second row on small screens.
     const card = projectFeedbackCard(label,meta.join('\n'),nav.slice(0,-2)) as {elements:object[]};

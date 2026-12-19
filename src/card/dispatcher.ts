@@ -171,7 +171,7 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
     formValue,
     fromCardAction: true,
     cardRoute: typeof payload.route === 'string' ? payload.route : undefined,
-    editAfter: deps.evt.raw && mode === 'p2p' ? Date.now() + 550 : undefined,
+    editAfter: deps.evt.raw && (mode === 'p2p'||cmd==='history.nav') ? Date.now() + 550 : undefined,
     projectCatalog: deps.projectCatalog,
     projectBindings: deps.projectBindings,
     sessionSync: deps.sessionSync,

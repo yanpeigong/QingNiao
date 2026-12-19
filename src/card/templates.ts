@@ -352,7 +352,8 @@ export function topicWelcomeCard(projectName: string, sessionTitle: string, cwd:
       ? '会话保存在服务器端的 Codex 中。请使用文字发送任务。'
       : '会话会保存到本机 Codex。桌面端未显示时，请切换为按时间排序。'),
     actions([
-      { text: '刷新进度', value: { cmd: 'sync' }, style: 'primary' },
+      { text: '对话历史', value: { cmd: 'history.current' }, style: 'primary' },
+      { text: '刷新进度', value: { cmd: 'sync' } },
       { text: '切换会话', value: { cmd: 'sessions' } },
       { text: '查看任务', value: { cmd: 'tasks' } },
     ]),

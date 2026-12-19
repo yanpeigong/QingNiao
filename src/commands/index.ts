@@ -1,3 +1,4 @@
+import { historyFor } from '../session/history';
 import { projectPanel } from '../card/project-panel';
 import { agentForRoute } from '../agent/codex/for-route';
 import { beginLiveView, stopLiveView } from '../project/live-view';
@@ -185,7 +186,7 @@ function isAdminCommand(cmd: string): boolean {
 // buttons carry a stable, host-checked route index, including for legacy local cards.
 interface Picker {
   projects?: { host: string; items: Project[] };
-  sessions?: { cwd: string; items: SessionSummary[]; filter?: string };
+  sessions?: { cwd: string; items: SessionSummary[]; filter?: string; historyOnly?: boolean };
 }
 const pickers = new WeakMap<WorkspaceStore, Map<string, Picker>>();
 const creating = new Set<string>();
@@ -422,6 +423,7 @@ async function panelAction(ctx:CommandContext,args:string) {
 }
 
 function clearPrivateSession(ctx: CommandContext): void {
+  historyFor(ctx.channel).clear(ctx.scope);
   ctx.pending?.cancel(ctx.scope);
   ctx.sessionSync?.stop(ctx.scope);
   ctx.sessions.clear(ctx.scope);
@@ -659,10 +661,7 @@ async function chooseProject(ctx: CommandContext, selection: string, action: 'op
   }
   if (host !== 'local') {
     if (action === 'use') return viewRemote(ctx, project, '');
-    return remoteCommand(ctx, project, true, async scoped => {
-      await privateSessions(scoped, project, '');
-      enableRemote(scoped, project.cwd);
-    });
+    return remoteCommand(ctx, project, true, scoped => privateSessions(scoped, project, '', true));
   }
   await privateSessions({...ctx,localRoute:routeToken(project.cwd)}, project, '');
 }
@@ -733,37 +732,66 @@ async function permittedSessions(ctx: CommandContext, project: Project): Promise
     .sort((a,b) => b.updatedAt - a.updatedAt);
 }
 
-async function privateSessions(ctx: CommandContext, project: Project, args: string): Promise<void> {
+// This index cannot grant execution access, even when a server has no working
+// sandbox. Never promote cached remote titles to selectable sessions.
+async function historicalSessions(ctx:CommandContext, project:Project) {
+  if (!ctx.remote || !ctx.agent.listHistorySessions || !ctx.agent.readHistory)
+    throw new Error('只读目录不可用');
+  const cwd = requireRoute(project.cwd);
+  const sessions = await ctx.agent.listHistorySessions(cwd);
+  if (!ctx.remote.current()) throw new Error('已切换远程项目');
+  return sessions.filter(s => s.cwd === cwd && s.status !== 'archived' && !s.parentThreadId)
+    .sort((a,b) => b.updatedAt - a.updatedAt);
+}
+
+async function privateSessions(ctx: CommandContext, project: Project, args: string, enableWork = false): Promise<void> {
   const state = picker(ctx);
+  const preview = !!ctx.remote && ctx.fromCardAction && args === 'history';
+  if (preview) args = '';
   if (args === 'search' && !ctx.formValue) return await sendCommandCard(ctx, sessionSearchCard(projectDisplayName(project)));
   if (!args.startsWith('page ') || state.sessions?.cwd !== project.cwd) {
     const filter = (args === 'search' ? normalizeFormText(ctx.formValue?.session_search)
       : args.startsWith('refresh ') ? (state.sessions?.cwd === project.cwd ? state.sessions.filter : '')
       : args.startsWith('page ') ? '' : args.replace(/^search\s+/, ''))?.trim().toLowerCase();
-    const sessions = await permittedSessions(ctx, project);
+    let historyOnly = preview || (!!ctx.remote && args.startsWith('refresh ') &&
+      state.sessions?.cwd === project.cwd && !!state.sessions.historyOnly);
+    let sessions: SessionSummary[];
+    try {
+      sessions = historyOnly ? await historicalSessions(ctx,project) : await permittedSessions(ctx,project);
+    } catch (err) {
+      if (historyOnly || !ctx.remote || !ctx.agent.listHistorySessions || !ctx.remote.current() ||
+          !(err instanceof Error) || err.name !== 'RemoteAccessError' || !/沙箱|权限配置/.test(err.message)) throw err;
+      sessions = await historicalSessions(ctx,project);
+      historyOnly = true;
+    }
     if (isDm(ctx) && ctx.workspaces.cwdFor(ctx.scope) !== project.cwd) return;
-    state.sessions = { cwd: project.cwd, filter, items: sessions.filter(s =>
+    state.sessions = { cwd: project.cwd, filter, historyOnly, items: sessions.filter(s =>
       !filter || (s.name || s.preview.slice(0, 80)).toLowerCase().includes(filter)) };
   }
-  const items = state.sessions.items;
+  const {items,historyOnly} = state.sessions;
   const page = pageNumber(args, items.length);
   const start = page * pageSize;
   const rows = items.slice(start, start + pageSize).map((s, i) => ({
     text: '**' + (start + i + 1) + '. ' + privateLabel(s.name || s.preview || '未命名会话') + '**\n' +
       sessionStatusText(s.status, s.activeFlags) + (currentThread(ctx, project) === s.threadId ? ' · 当前会话' : ''),
-    choices: [{ label: '继续此会话', cmd: 'session.open', arg: s.threadId },
+    choices: historyOnly ? [{label:'查看历史',cmd:'session.history',arg:s.threadId}] :
+      [{ label: '继续此会话', cmd: 'session.open', arg: s.threadId },
       { label: '查看详情', cmd: 'session.detail', arg: s.threadId }],
   }));
-  const nav: Choice[] = [{ label: '刷新本页', cmd: 'sessions.refresh', arg: String(page) }, { label: '搜索会话', cmd: 'sessions.search' }];
-  nav.push({ label: isDm(ctx) ? '新会话' : '新建话题', cmd: 'new' });
+  const nav: Choice[] = [{ label: '刷新本页', cmd: 'sessions.refresh', arg: String(page) }];
+  if (!historyOnly) nav.push({ label: '搜索会话', cmd: 'sessions.search' },
+    { label: isDm(ctx) ? '新会话' : '新建话题', cmd: 'new' });
   if (ctx.remote && isDm(ctx)) nav.push({ label: '切换主机', cmd: 'projects' });
-  const prompt = ctx.remote && isDm(ctx)
-    ? '点「继续此会话」或发 /resume 序号。点「新会话」或发 /new 后，下一条需求会在此服务器执行。'
+  const prompt = historyOnly
+    ? '只读目录 · 点「查看历史」阅读完整对话。可以开启同步，无法在此列表启动任务。'
+    : ctx.remote && isDm(ctx)
+    ? '「查看详情」可读完整历史。点「继续此会话」或发 /resume 序号。点「新会话」或发 /new 后，下一条需求会在此服务器执行。'
     : isDm(ctx)
-    ? '私聊已选择此项目。点「继续此会话」或发 /resume 序号。发 /new 新建会话，/archived 只读查看归档。'
-    : '点「继续此会话」，在对应话题内回复。列表折叠时点「展开」。';
+    ? '「查看详情」可读完整历史。点「继续此会话」或发 /resume 序号。发 /new 新建会话，/archived 只读查看归档。'
+    : '「查看详情」可读完整历史。点「继续此会话」后在工作话题内回复。';
   await sendPicker(ctx, args, pickerCard(projectDisplayName(project) + ' · ' + items.length + ' 个会话', prompt,
     rows, nav, page, items.length, 'sessions.page', undefined, !isDm(ctx)));
+  if (enableWork && !historyOnly) enableRemote(ctx, project.cwd);
   log.info('private', 'sessions-listed', { direct: isDm(ctx), count: items.length, page });
 }
 
@@ -777,15 +805,23 @@ function currentThread(ctx: CommandContext, project: Project): string | undefine
 
 async function privateSession(ctx: CommandContext, project: Project, args: string): Promise<void> {
   const [mode, target, extra] = args.split(/\s+/);
-  if (extra || !mode || !['open', 'detail', 'review', 'compact', 'fork'].includes(mode))
+  const historyOnly = mode === 'history' && !!ctx.remote && !!ctx.fromCardAction;
+  if (extra || !mode || (!historyOnly && !['open', 'detail', 'review', 'compact', 'fork'].includes(mode)))
     return reply(ctx, '此会话操作未开放。发 /sessions 查看可用会话。');
-  const selected = mode === 'open' || mode === 'detail' ? target : currentThread(ctx, project);
+  const selected = mode === 'open' || mode === 'detail' || historyOnly ? target : currentThread(ctx, project);
   if (!selected || (target && target !== selected)) return reply(ctx, '请先选择当前项目的会话。');
-  const summary = (await permittedSessions(ctx, project)).find(s => s.threadId === selected);
+  const index = historyOnly || (mode === 'detail' && ctx.remote && ctx.agent.listHistorySessions)
+    ? await historicalSessions(ctx,project) : await permittedSessions(ctx, project);
+  const summary = index.find(s => s.threadId === selected);
   if (!summary || (isDm(ctx) && ctx.workspaces.cwdFor(ctx.scope) !== project.cwd))
     return reply(ctx, '当前项目中没有这个未归档会话。请重新发送 /sessions。');
   const title = privateLabel(summary.name || summary.preview || '未命名会话');
-  if (mode === 'detail') {
+  if (mode === 'detail' || historyOnly) {
+    if (ctx.agent.readHistory) {
+      if (!await historyFor(ctx.channel).open(ctx,{project,session:selected,title,preview:true,historyOnly}))
+        return reply(ctx,'暂时无法读取完整对话。请确认项目和会话仍可访问。');
+      return;
+    }
     if (!ctx.agent.readSession) return reply(ctx, '暂时无法读取会话。');
     const detail = await ctx.agent.readSession(selected);
     if ((ctx.remote && !ctx.remote.current()) || detail.cwd !== project.cwd ||
@@ -825,10 +861,16 @@ async function privateSession(ctx: CommandContext, project: Project, args: strin
     ctx.pending?.cancel(ctx.scope);
     ctx.sessionSync?.stop(ctx.scope);
     if (ctx.remote && summary.status === 'active')
-      return reply(ctx,'此远程会话仍在运行。请等任务结束后再继续。');
+      return reply(ctx,'此远程会话仍在运行。点「查看详情」再点「开启同步」可看进度，等任务结束后再继续。');
     enableRemote(ctx, project.cwd);
+    historyFor(ctx.channel).clear(ctx.scope);
     ctx.sessions.set(ctx.scope, threadId, project.cwd);
     log.info('private', 'dm-session-selected');
+    if (ctx.agent.readHistory) {
+      const shown=await historyFor(ctx.channel).open(ctx,{project,session:threadId,title:name});
+      if (shown) return;
+      return reply(ctx,'已连接会话，但暂时未能显示历史。可以发送「历史」重新读取。');
+    }
     return await commandFeedback(ctx, ctx.remote ? '已选中远程会话' : '已连接会话', '**' + privateLabel(projectDisplayName(project)) + ' · ' + name +
       '**\n继续在此私聊输入需求即可。请避免在手机和 Mac 同时操作同一会话。', [
         { text: '刷新进度', value: { cmd: 'sync' }, style: 'primary' },
@@ -845,6 +887,12 @@ async function privateSession(ctx: CommandContext, project: Project, args: strin
     if (existing) {
       if (existing.chatId !== ctx.msg.chatId || existing.createdBy !== ctx.msg.senderId)
         return reply(ctx, '无法确认原话题的归属。');
+      if (ctx.agent.readHistory && existing.rootMessageId) {
+        const shown=await historyFor(ctx.channel).open(ctx,{project,session:threadId,title:name,topic:existing});
+        return commandFeedback(ctx, '会话已绑定',shown?
+          '已将对话历史发送到原话题「'+name+'」。进入该话题查看和回复。':
+          '未能读取历史，请在原工作话题里发送「历史」重试。',[]);
+      }
       if (existing.rootMessageId) {
         await ctx.channel.send(existing.chatId, { markdown: '已定位「' + name + '」，回复本话题即可继续。' },
           { replyTo: existing.rootMessageId, replyInThread: true });
@@ -852,9 +900,13 @@ async function privateSession(ctx: CommandContext, project: Project, args: strin
       return commandFeedback(ctx, '会话已绑定', '请在本群原话题继续「' + name + '」。', []);
     }
     if (ctx.remote && summary.status === 'active')
-      return reply(ctx, '此远程会话仍在运行。请等任务结束后再继续。');
+      return reply(ctx, '此远程会话仍在运行。点「查看详情」再点「开启同步」可看进度，等任务结束后再继续。');
     await createSessionTopic(ctx, project, threadId, name);
     log.info('private', 'topic-connected');
+    const topic=ctx.projectBindings?.findTopicByThread(threadId,project.projectKey);
+    if (ctx.agent.readHistory && topic &&
+        !await historyFor(ctx.channel).open(ctx,{project,session:threadId,title:name,topic}))
+      return reply(ctx,'话题已创建，暂时未能显示历史。请在工作话题内发送「历史」重试。');
   } finally {
     creating.delete(key);
   }
@@ -867,6 +919,12 @@ async function showArchive(ctx: CommandContext, project: Project, args:string): 
   if(args.startsWith('detail ') && ctx.fromCardAction){
     const target=all.find(t=>t.threadId===args.slice(7));
     if(!target) return reply(ctx,'归档列表已变化，请重新发送 /archived。');
+    if (ctx.agent.readHistory) {
+      const shown=await historyFor(ctx.channel).open(ctx,{project,session:target.threadId,
+        title:privateLabel(target.name||target.preview||'归档会话'),archived:true});
+      if (!shown) return reply(ctx,'无法读取归档对话，请重新打开归档列表。');
+      return;
+    }
     const detail=await ctx.agent.readArchivedSession(cwd,target.threadId);
     if(detail.cwd!==cwd || detail.status!=='archived' || detail.threadId!==target.threadId) return;
     const card=sessionDetailCard(projectDisplayName(project)+' · 归档只读',detail) as {elements:object[]};
@@ -991,8 +1049,8 @@ async function dispatchPrivate(cmd: string, args: string, ctx: CommandContext): 
   try {
     if (cmd === 'panel' && dm) return await panelAction(ctx,args);
     if (cmd === 'help') return reply(ctx, dm
-      ? '打开私聊 Pin 中的「Codex 项目面板」，或发「项目」。用下拉框选择主机和项目，切换主机会解绑当前私聊项目。\n「项目 2」跳到当前主机第 2 页。用 /use 项目名 或 /use 序号 选择该主机的项目。\n服务器项目点「私聊使用」继续或新建会话，点「只读预览」浏览会话标题。本地和服务器项目都可创建私人项目群。归档仅支持本地 Mac。\n/sessions 关键词 搜索会话 · /resume 序号 继续会话 · /archived 只读查看归档\n/new 新会话 · /status 状态 · /tasks 任务 · /stop 停止\n/sync 刷新 · /sync auto 自动刷新 · /sync stop 关闭自动刷新'
-      : '发「工作台」打开项目菜单，发「会话」选择已有会话，发「新建话题」开始新任务。在对应话题内回复需求。\n/status 查看状态 · /tasks 任务 · /stop 停止 · /sync 刷新\n切换项目请私聊机器人。');
+      ? '发「历史」查看完整对话并同步，/history stop 暂停同步。\n打开私聊 Pin 中的「Codex 项目面板」，或发「项目」。用下拉框选择主机和项目，切换主机会解绑当前私聊项目。\n「项目 2」跳到当前主机第 2 页。用 /use 项目名 或 /use 序号 选择该主机的项目。\n服务器项目点「私聊使用」继续或新建会话，点「只读预览」→「查看历史会话」可阅读在线项目的对话。本地和服务器项目都可创建私人项目群。归档仅支持本地 Mac。\n/sessions 关键词 搜索会话 · /resume 序号 继续会话 · /archived 只读查看归档\n/new 新会话 · /status 状态 · /tasks 任务 · /stop 停止\n/sync 刷新 · /sync auto 自动刷新 · /sync stop 关闭自动刷新'
+      : '在工作话题里发「历史」查看对话并同步，/history stop 暂停同步。\n发「工作台」打开项目菜单，发「会话」选择已有会话，发「新建话题」开始新任务。在对应话题内回复需求。\n/status 查看状态 · /tasks 任务 · /stop 停止 · /sync 刷新\n切换项目请私聊机器人。');
     if (dm && (cmd === 'projects' || cmd === 'welcome')) return await privateProjects(ctx, args);
     if (cmd === 'use' && !ctx.fromCardAction) return await chooseProject(ctx, args, 'numberOrName');
     if (cmd === 'project' && args.startsWith('work ')) return await chooseProject(ctx, args.slice(5), 'work');
@@ -1001,10 +1059,12 @@ async function dispatchPrivate(cmd: string, args: string, ctx: CommandContext): 
     // Stopping a still-running task must remain possible even if Codex no
     // longer lists the host. Only a typed command can use this shortcut.
     if (dm && cmd === 'stop' && !args && !ctx.fromCardAction) return await handleStop('',ctx);
-    if (dm && cmd === 'sync' && args === 'stop' && !ctx.fromCardAction) {
-      ctx.sessionSync?.stop(ctx.scope);
-      stopLiveView(ctx.channel);
-      return reply(ctx,'已停止当前卡片的自动同步。');
+    if ((cmd==='history'||cmd==='sync') && args==='stop' && !ctx.fromCardAction) {
+      const paused=await historyFor(ctx.channel).pause(ctx.scope,ctx.msg.rootId);
+      if(dm && cmd==='sync') stopLiveView(ctx.channel);
+      const progress=ctx.sessionSync?.stop(ctx.scope);
+      if(cmd==='history' && !paused && !progress) return reply(ctx,'当前话题或私聊没有开启历史同步。');
+      return reply(ctx,'已停止当前会话的自动同步。');
     }
     if (dm && selectedHost(ctx) !== 'local') refreshRemoteProjects();
     const project = await currentProject(ctx);
@@ -1015,6 +1075,28 @@ async function dispatchPrivate(cmd: string, args: string, ctx: CommandContext): 
     if (!dm && (cmd === 'projects' || cmd === 'welcome'))
       return await sendCommandCard(ctx, projectWelcomeCard(project));
     const remote = hostForRoute(project.cwd) !== 'local';
+    if (cmd==='history' && args.startsWith('nav ')) {
+      const result=await historyFor(ctx.channel).navigate(ctx,project,args);
+      if(result==='done') return;
+      if(result==='expired') return reply(ctx,'这张历史卡已更新或失效。请使用最新卡片，或在原会话中发送「历史」。');
+      // A preview never selects a project. Explicit resume uses exactly the
+      // same account, host, directory and active-writer checks as the picker.
+      if (remote) {cmd='remote';args='action '+routeToken(project.cwd)+' session.open '+result.resume;}
+      else {cmd='session';args='open '+result.resume;}
+    }
+    if ((cmd==='history' && ['', 'current', 'auto'].includes(args)) ||
+        (cmd==='sync' && args==='auto' && ctx.agent.readHistory && currentThread(ctx, project))) {
+      if (dm && ctx.cardRoute && ctx.cardRoute!==routeToken(project.cwd))
+        return reply(ctx,'项目已变更，请在当前会话中发送「历史」。');
+      const topic=dm?undefined:projectTopic(ctx.projectBindings!,project,ctx.msg);
+      const id=dm?ctx.sessions.resumeFor(ctx.scope,project.cwd):topic?.codexThreadId;
+      if (!id) return reply(ctx,'请先点「继续此会话」，或在已开始工作的会话话题内发送「历史」。');
+      const agent=remote?agentForRoute(ctx.agent,project.cwd):ctx.agent;
+      ctx.sessionSync?.stop(ctx.scope);
+      const shown=await historyFor(ctx.channel).open({...ctx,agent},{project,session:id,title:'当前会话',topic});
+      if (!shown) return reply(ctx,'历史暂时不可用。请核对会话与连接后重新发送「历史」。');
+      return;
+    }
     if (dm && ctx.fromCardAction && (
       (ctx.cardRoute && ctx.cardRoute !== routeToken(project.cwd)) ||
       (!remote && (cmd==='new'||cmd==='reset'||(cmd==='session'&&args==='new')) && !ctx.cardRoute)
@@ -1023,7 +1105,7 @@ async function dispatchPrivate(cmd: string, args: string, ctx: CommandContext): 
     if (remote) {
       if (dm && cmd === 'remote' && args.startsWith('page ')) return await viewRemote(ctx, project, args);
       if (cmd === 'remote' && args.startsWith('action ')) {
-        const match = /^action (\S+) (sessions(?:\.(?:page|refresh|search))?|session\.(?:open|detail)|new|sync(?:\.(?:auto|stop))?|status|tasks)(?: (\S+))?$/.exec(args);
+        const match = /^action (\S+) (sessions(?:\.(?:page|refresh|search|history))?|session\.(?:open|detail|history)|new|sync(?:\.(?:auto|stop))?|status|tasks)(?: (\S+))?$/.exec(args);
         if (!ctx.fromCardAction || !match || match[1] !== routeToken(project.cwd))
           return reply(ctx,'这张卡片属于另一个项目，请重新发送 /sessions。');
         const [verb, sub] = match[2]!.split('.');
@@ -1064,7 +1146,7 @@ async function dispatchPrivate(cmd: string, args: string, ctx: CommandContext): 
     const changeTarget = creatingThread || opening || cmd === 'resume';
     if (!changeTarget && cmd !== 'sessions' && !(cmd === 'status' && !args) &&
         !(!dm && cmd === 'project' && args === 'status') &&
-        !(cmd === 'session' && ctx.fromCardAction && /^detail \S+$/.test(args)) &&
+        !(cmd === 'session' && ctx.fromCardAction && /^(?:detail|history) \S+$/.test(args)) &&
         !(cmd === 'sync' && (args === '' || args === 'auto')))
       return reply(ctx,'服务器项目暂不支持该操作。发送 /sessions 选择会话，或发 /new 新建。');
     if (!dm) return await acknowledgeCard(ctx, groupRemoteCommand(ctx, project, cmd, args));
@@ -1083,6 +1165,7 @@ async function projectCommand(ctx: CommandContext, project: Project, cmd: string
   if (cmd === 'archived') return await showArchive(ctx,project,args);
   if (cmd === 'resume') {
     const list = picker(ctx).sessions;
+    if (list?.cwd === project.cwd && list.historyOnly) return reply(ctx,'此列表仅供阅读。请先点「私聊使用」或重新打开可执行的会话列表。');
     const selected = list?.cwd === project.cwd && /^[1-9]\d*$/.test(args) ? list.items[Number(args) - 1] : undefined;
     if (!selected) return await privateSessions(ctx, project, '');
     return await privateSession(ctx, project, 'open ' + selected.threadId);
@@ -1104,6 +1187,7 @@ async function projectCommand(ctx: CommandContext, project: Project, cmd: string
     }
     ctx.pending?.cancel(ctx.scope);
     ctx.sessionSync?.stop(ctx.scope);
+    historyFor(ctx.channel).clear(ctx.scope);
     ctx.sessions.clear(ctx.scope);
     return await commandFeedback(ctx, '已准备新会话', '当前项目为 ' + privateLabel(projectDisplayName(project)) + '，请直接输入需求。', []);
   }
@@ -1143,6 +1227,10 @@ export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
   // shortcuts in personal groups must still reach the project controls.
   const personal = isPersonal(ctx.controls.cfg);
   if (personal) {
+    aliases['历史'] = '/history';
+    aliases['对话历史'] = '/history';
+    aliases['历史对话'] = '/history';
+    aliases['查看历史'] = '/history';
     aliases['工作台'] = '/welcome';
     aliases['项目工作台'] = '/welcome';
     aliases['新建话题'] = '/session new';

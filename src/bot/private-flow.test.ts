@@ -748,3 +748,83 @@ it('does not start a task from an accidental reply to a group menu or a lost roo
     expect(localRun).not.toHaveBeenCalled();
   } finally {await close();}
 });
+
+it('blocks replies to local DM history cards before queuing or steering, preserving ordinary quotes', async () => {
+  const {msg,localRun,dm,workspaces,sessions,taskStore,settle,close} = await privateRemoteContext();
+  const cwd = PROJECT_ROOTS[0]!;
+  let release!: () => void;
+  const block = new Promise<void>(resolve => { release = resolve; });
+  const submitPrompt = vi.fn(async () => true);
+  localRun.mockImplementation(() => ({
+    events: (async function*() {
+      yield {type:'system',sessionId:'selected',cwd};
+      await block;
+      yield {type:'done'};
+    })(),
+    stop:vi.fn(async () => release()), submitPrompt, waitForExit:async () => true,
+  }));
+  const get = vi.fn(async ({path:{message_id:id}}: {path:{message_id:string}}) => {
+    if (id === 'om_unavailable') throw new Error('offline');
+    const plain = id === 'om_plain';
+    const card = id === 'om_title' ? { title:'对话历史 · Test' } : { cmd:'history.nav' };
+    return {code:0,data:{items:[{
+      chat_id:dm, message_id:id, msg_type:plain ? 'text' : 'interactive', sender:{id:'ou_example'},
+      body:{content:JSON.stringify(plain ? {text:'quoted detail'} : {...card,text:'private transcript'})},
+    }]}};
+  });
+  io.rawClient.im.v1.message.get = get;
+  try {
+    workspaces.setCwd(dm,cwd);
+    sessions.set(dm,'selected',cwd);
+    for (const replyToMessageId of ['om_history','om_title','om_unavailable']) {
+      await msg('wrong thread',{replyToMessageId});
+      expect(io.send.mock.calls.at(-1)?.[1]?.markdown).toContain('继续此会话');
+    }
+    await msg('normal request',{replyToMessageId:'om_plain'});
+    await vi.waitFor(() => expect(localRun).toHaveBeenCalledTimes(1), {timeout:2200});
+    const request = localRun.mock.calls[0]![0];
+    expect(request.sessionId).toBe('selected');
+    expect(request.prompt).toContain('normal request');
+    expect(request.prompt).toContain('quoted detail');
+    expect(request.prompt).not.toMatch(/wrong thread|private transcript/);
+    expect(get.mock.calls.filter(([req]) => req.path.message_id === 'om_plain')).toHaveLength(1);
+    for (const text of ['! redirect', 'add work']) {
+      await msg(text,{replyToMessageId:'om_history'});
+      expect(io.send.mock.calls.at(-1)?.[1]?.markdown).toContain('继续此会话');
+    }
+    expect(submitPrompt).not.toHaveBeenCalled();
+    await msg('! adjust',{replyToMessageId:'om_plain'});
+    expect(submitPrompt).toHaveBeenCalledWith('steer',expect.stringContaining('quoted detail'),[],undefined);
+    release();
+    await settle();
+    expect(localRun).toHaveBeenCalledTimes(1);
+    expect(taskStore.list()).toHaveLength(1);
+  } finally {release(); await close();}
+});
+
+it('keeps a bound local topic reply in its session without forwarding the history card', async () => {
+  const {msg,owner,localRun,projectBindings,api,close} = await privateGroupContext();
+  const chatId = 'oc_local', threadId = 'omt_local', rootId = 'om_work';
+  const cwd = PROJECT_ROOTS[0]!;
+  const projectKey = 'local::' + cwd;
+  try {
+    await projectBindings.bindProject(projectKey,chatId);
+    await projectBindings.bindTopic({
+      chatId,topicId:threadId,rootMessageId:rootId,projectKey,createdBy:owner,
+      codexThreadId:'bound',updatedAt:1,
+    });
+    api.message.get = async ({path:{message_id:id}}: {path:{message_id:string}}) => ({
+      code:0,data:{items:[{
+        chat_id:chatId,message_id:id,msg_type:'interactive',thread_id:threadId,
+        body:{content:JSON.stringify({cmd:'history.nav',text:'private transcript'})},
+      }]},
+    });
+    localRun.mockImplementation(() => ({
+      events:(async function*(){yield {type:'system',sessionId:'bound',cwd}; yield {type:'done'};})(),
+      stop:vi.fn(),waitForExit:async () => true,
+    }));
+    await msg('normal topic request',{chatId,chatType:'group',threadId,rootId,replyToMessageId:'om_history'});
+    await vi.waitFor(() => expect(localRun).toHaveBeenCalledTimes(1), {timeout:2200});
+    expect(localRun.mock.calls[0]![0]).toMatchObject({cwd,sessionId:'bound',prompt:'normal topic request'});
+  } finally {await close();}
+});

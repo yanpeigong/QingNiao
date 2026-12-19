@@ -417,6 +417,42 @@ describe('owner-only project and history controls', () => {
     return { ...fixture, first, second, list, read, view, localList, adapter };
   }
 
+  it.each(['preview', 'no-sandbox'])('reads history without granting work permissions (%s)', async mode => {
+    const {ctx, text, click, send, updateCard, first, list, adapter} = await setupRemote();
+    const route = routeToken(first.cwd);
+    const listHistorySessions = vi.fn().mockResolvedValue([{...history[0]!, cwd:first.cwd}]);
+    const readHistory = vi.fn().mockResolvedValue({
+      cwd:first.cwd, threadId:'t1', status:'idle', updatedAt:1,
+      turns:[{id:'one',messages:[{role:'assistant',text:'read-only reply'}]}],
+    });
+    Object.assign(adapter, {listHistorySessions, readHistory});
+    await click('projects','host '+first.hostId);
+    if (mode === 'preview') {
+      await click('project','use '+route);
+      await click('remote','action '+route+' sessions.history');
+      expect(list).not.toHaveBeenCalled();
+    } else {
+      list.mockRejectedValueOnce(Object.assign(Error('无法启动受限沙箱'), {name:'RemoteAccessError'}));
+      await click('project','work '+route);
+      expect(list).toHaveBeenCalledOnce();
+    }
+    expect(listHistorySessions).toHaveBeenCalledWith(first.cwd);
+    const menu = JSON.stringify(updateCard.mock.calls.at(-1));
+    expect(menu).toContain('只读目录');
+    expect(menu).toContain(route+' session.history t1');
+    expect(menu).not.toContain('session.open');
+    await click('remote','action '+route+' session.history t1');
+    expect(readHistory).toHaveBeenCalledWith(first.cwd, 't1', undefined, false);
+    const card = JSON.stringify(send.mock.calls.at(-1));
+    expect(card).toContain('read-only reply');
+    expect(card).toContain('开启同步');
+    expect(card).not.toContain('继续此会话');
+    await text('/resume 1');
+    expect(ctx.workspaces.remoteEnabled(ctx.scope,first.cwd)).toBe(false);
+    expect(ctx.sessions.resumeFor(ctx.scope,first.cwd)).toBeUndefined();
+    expect(adapter.createSession).not.toHaveBeenCalled();
+  });
+
   it('keeps read-only cards safe, uses live remote history for private work and binds callbacks to the host',async()=>{
     const {ctx,text,click,send,updateCard,create,first,second,list,read,view,localList} = await setupRemote();
     await text('/use first project');

@@ -85,7 +85,7 @@ export async function canStartTopic(channel:LarkChannel, msg:GroupMessage) {
         (item.thread_id && item.thread_id!==msg.threadId)) return false;
     const body=item.body?.content;
     return item.sender?.sender_type==='app' && item.msg_type==='interactive' &&
-      !!body && body.includes('当前位置：Codex 工作话题') && body.includes('新会话 · ');
+      !!body && !/history\.nav|Codex 对话历史/.test(body) && body.includes('当前位置：Codex 工作话题') && body.includes('新会话 · ');
   } catch { return false; }
 }
 

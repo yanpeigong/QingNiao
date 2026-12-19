@@ -21,19 +21,13 @@ export interface QuotedContext {
   rawContentType: string;
 }
 
-/**
- * Fetch and normalize the content of a message that the user is reply-quoting.
- *
- * Why this is non-trivial: `im.v1.message.get` returns a flat `ApiMessageItem`
- * list (parent + descendants for merge_forward), but the bot intake pipeline
- * deals in `NormalizedMessage`. We synthesize a `RawMessageEvent` from the
- * parent item and feed it through the SDK's `normalize` so merge_forward gets
- * the same `<forwarded_messages>` expansion path that live events do.
- *
- * `chatId` / `chatType` on the synthesized raw event don't have to be real —
- * normalize doesn't validate them, and downstream only uses the resulting
- * `content`. Same for mentions (we don't pass any).
- */
+function historyMessage(item: ApiMessageItem) {
+  // Some card representations omit actions and the notification summary,
+  // leaving only the visible heading.
+  return item.msg_type === 'interactive' &&
+    /history\.nav|Codex 对话历史|对话历史 · /.test(item.body?.content ?? '');
+}
+
 /**
  * Rewrite an interactive sub-message's body.content so the SDK's
  * `convertInteractive` → `walkCard` finds a text node and emits real card
@@ -48,6 +42,7 @@ export interface QuotedContext {
  * layer.
  */
 function preExpandInteractive(item: ApiMessageItem): ApiMessageItem {
+  if (historyMessage(item)) return {...item,body:{content:'{}'}};
   if (item.msg_type !== 'interactive') return item;
   const raw = item.body?.content;
   if (typeof raw !== 'string' || raw.length === 0) return item;
@@ -59,9 +54,23 @@ function preExpandInteractive(item: ApiMessageItem): ApiMessageItem {
   return { ...item, body: { ...item.body, content: wrapper } };
 }
 
+/**
+ * Fetch and normalize the content of a message that the user is reply-quoting.
+ *
+ * Why this is non-trivial: `im.v1.message.get` returns a flat `ApiMessageItem`
+ * list (parent + descendants for merge_forward), but the bot intake pipeline
+ * deals in `NormalizedMessage`. We synthesize a `RawMessageEvent` from the
+ * parent item and feed it through the SDK's `normalize` so merge_forward gets
+ * the same `<forwarded_messages>` expansion path that live events do.
+ *
+ * `chatId` / `chatType` on the synthesized raw event don't have to be real —
+ * normalize doesn't validate them, and downstream only uses the resulting
+ * `content`. Same for mentions (we don't pass any).
+ */
 export async function fetchQuotedContext(
   channel: LarkChannel,
   messageId: string,
+  expectedChat?: string,
 ): Promise<QuotedContext | undefined> {
   let items: ApiMessageItem[];
   try {
@@ -79,8 +88,10 @@ export async function fetchQuotedContext(
     });
     return undefined;
   }
-  const parent = items[0];
-  if (!parent || !parent.message_id) return undefined;
+  const parent: (ApiMessageItem & { chat_id?: string }) | undefined = items[0];
+  if (!parent || !parent.message_id || historyMessage(parent)) return undefined;
+  if (expectedChat && (parent.message_id !== messageId || (parent.chat_id && parent.chat_id !== expectedChat) ||
+      !parent.msg_type || (parent.msg_type === 'interactive' && !parent.body?.content))) return undefined;
 
   // Reuse the already-fetched items when the SDK re-asks for sub-messages of
   // this same id (merge_forward case). For nested merge_forwards inside, fall

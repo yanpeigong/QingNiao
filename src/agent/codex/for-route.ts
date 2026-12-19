@@ -3,8 +3,8 @@ import type { AgentAdapter, AgentRun, AgentRunOptions } from '../types';
 import { CodexAdapter } from './adapter';
 import { RemoteAccessError, RemoteEndpoint } from './remote-endpoint';
 
-// Local handlers never see a virtual SSH directory. Each remote operation
-// owns its own JSONL channel, so an approval ID cannot cross projects or runs.
+// Local handlers never see a virtual SSH directory. Each remote execution
+// owns its own JSONL channel, so approvals cannot cross projects or runs.
 export function agentForRoute(local:AgentAdapter, cwd:string):AgentAdapter {
   if (!cwd.startsWith('ssh://')) {
     requireTestRoot(cwd);
@@ -19,6 +19,16 @@ export function agentForRoute(local:AgentAdapter, cwd:string):AgentAdapter {
   async function using<T>(fn:(agent:CodexAdapter)=>Promise<T>) {
     const agent=create();
     try {return await fn(agent);} finally {await agent.close();}
+  }
+  // Only history polls share this read-only transport. Never share it with
+  // task execution or retain message text in a connection cache.
+  type Reader = {agent: CodexAdapter; active: number; timer?: NodeJS.Timeout};
+  let reader: Reader | undefined;
+  async function release(target = reader) {
+    if (!target || target !== reader) return;
+    reader = undefined;
+    clearTimeout(target.timer);
+    await target.agent.close();
   }
   return {
     id:'codex',
@@ -35,6 +45,43 @@ export function agentForRoute(local:AgentAdapter, cwd:string):AgentAdapter {
           .map(s=>({...s,cwd,preview:''}));
       });
     },
+    async listHistorySessions(path) {
+      check(path);
+      return using(async agent=>{
+        const sessions=await agent.listRemoteHistorySessions(endpoint.root);
+        check(path);
+        return sessions.filter(s=>s.cwd===endpoint.root && s.status!=='archived' && !s.parentThreadId)
+          .map(s=>({...s,cwd}));
+      });
+    },
+    async readHistory(path, id, cursor, archived = false) {
+      try {
+        check(path);
+        if (archived || !id) throw new RemoteAccessError('请选择当前项目下的非归档会话。');
+      } catch (err) {
+        await release();
+        throw err;
+      }
+      const current: Reader = reader ??= {agent:create(), active:0};
+      clearTimeout(current.timer);
+      current.active++;
+      try {
+        const page = await current.agent.readHistory(endpoint.root, id, cursor);
+        if (reader !== current || page.cwd !== endpoint.root || page.threadId !== id || page.status === 'archived')
+          throw new RemoteAccessError('历史浏览已结束，或该会话不在当前项目。');
+        check(path);
+        return {...page,cwd};
+      } catch (err) {
+        await release(current);
+        throw err;
+      } finally {
+        current.active--;
+        if (reader === current && !current.active) {
+          current.timer = setTimeout(() => { void release(current); },25_000).unref();
+        }
+      }
+    },
+    closeHistory: () => release(),
     async readSession(id) {
       check(cwd);
       return using(async agent=>{

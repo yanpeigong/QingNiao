@@ -18,7 +18,7 @@ type View = {
   page?: HistoryPage; index: number; cursors: (string | undefined)[]; expanded?: Position;
   timer?: NodeJS.Timeout; busy: boolean; delayedUntil: number; failures: number;
   fingerprint?: string; waiting?: boolean; writing?: Promise<void>;
-  previewScope?: string; nextCheck?: number;
+  previewScope?: string; nextCheck?: number; inline?: boolean;
 };
 
 export interface HistoryTarget {
@@ -63,6 +63,20 @@ export class HistoryDesk {
     v.live = false;
     v.page = undefined;
     void v.agent.closeHistory?.().catch(() => { });
+  }
+
+  hasCard(chat: string, id: string) {
+    return [...this.screens.values()].some(v => v.dm && v.chat === chat && v.id === id && !!v.revision && this.current(v));
+  }
+
+  // Returning from the history reader reuses the same DM card. Invalidate
+  // the reader first, then let any already-issued patch finish before the
+  // picker renders. Never redirect the DM to an old card's project.
+  async releaseCard(chat: string, id: string) {
+    const v = [...this.screens.values()].find(it => it.dm && it.chat === chat && it.id === id);
+    if (!v) return;
+    this.dispose(v);
+    await v.writing?.catch(() => {});
   }
 
   clear(scope: string) {
@@ -129,7 +143,7 @@ export class HistoryDesk {
     const revision = rev();
     const card = historyCard({
       page: v.page, project: projectDisplayName(v.project), title: v.title,
-      pageIndex: v.index, expanded: v.expanded, live: v.live, revision, preview: v.preview, historyOnly: v.historyOnly,
+      pageIndex: v.index, expanded: v.expanded, live: v.live, revision, preview: v.preview, historyOnly: v.historyOnly, direct: v.dm, inline: v.inline,
       notice: notice ?? (v.waiting ? '有新对话，点「回到最新」查看。' : undefined),
     });
     if (v.id) await this.channel.updateCard(v.id, card);
@@ -223,17 +237,32 @@ export class HistoryDesk {
     if (!valid()) return false;
     const old = this.screens.get(scope);
     if (old) this.dispose(old);
+    // A pinned chooser can be hundreds of messages above the input field.
+    // Replace that card, so opening a thread never requires scrolling down.
+    const inline = dm && ctx.panelSource && ctx.fromCardAction && !!ctx.msg.messageId;
     const v: View = {
       scope, chat, owner, dm, project, title: target.title, agent, session, topic, preview, historyOnly: !!target.historyOnly,
       valid, live: !preview, archived: !!target.archived, revision: '', index: 0, cursors: [undefined],
-      busy: true, delayedUntil: 0, failures: 0
+      inline, id: inline ? ctx.msg.messageId : undefined,
+      busy: true, delayedUntil: inline ? ctx.editAfter ?? 0 : 0, failures: 0
     };
     this.screens.set(scope, v);
     try {
       v.page = await this.read(v);
       v.fingerprint = digest(v.page);
-      await this.draw(v, v.archived ? undefined : preview ? '仅预览，未切换会话。' :
-        dm ? '已连接，在私聊里直接发送需求即可继续。' : '在本话题内回复即可继续。');
+      const notice = v.archived ? undefined : v.historyOnly ? '仅供阅读，此服务器暂不支持发送任务。' :
+        preview ? '仅预览，未切换会话。' : dm ? '已连接，直接在下方发消息即可。' : '在本话题内回复即可继续。';
+      try {
+        await this.draw(v, notice);
+      } catch (err) {
+        if (!inline || !this.current(v)) throw err;
+        // Feishu may reject edits to old cards. Fall back to the same
+        // verified owner DM and bind future refreshes to the new receipt.
+        v.inline = false;
+        v.id = undefined;
+        await this.draw(v, notice);
+      }
+      if (!this.current(v) || !v.page) return true;
       if (!preview) {
         const prior = this.screens.get(chat + '#preview');
         if (prior?.session === session) this.dispose(prior);

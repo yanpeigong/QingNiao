@@ -358,7 +358,8 @@ describe('owner-only project and history controls', () => {
   });
   it('requires an explicit project choice after the pinned panel falls behind a host switch',async()=>{
     const {ctx,text,click,send,updateCard,create}=await setup();
-    await text('项目');
+    await text('项目群');
+    ctx.msg.messageId='sent';
     const panel=send.mock.calls.at(-1)![1].card;
     const select=panel.body.elements.find((e:any)=>e.name==='panel_project');
     const value=select.options[0].value;
@@ -416,6 +417,106 @@ describe('owner-only project and history controls', () => {
     view.mockReset();
     return { ...fixture, first, second, list, read, view, localList, adapter };
   }
+
+  function option(card:any, name:string, id:string):string {
+    const select=card.body.elements.find((e:any)=>e.name==='panel_'+name);
+    return select.options.find((o:any)=>o.value.endsWith(':'+id)).value;
+  }
+
+  function panelButton(card:any, name:string, index=0):string {
+    const buttons:any[]=[];
+    JSON.stringify(card,(_,v)=>{
+      if(v?.cmd==='panel.'+name) buttons.push(v.arg);
+      return v;
+    });
+    return buttons[index];
+  }
+
+  it('uses one DM chooser for project, paginated conversation titles, history and a new chat', async()=>{
+    const {ctx,text,click,send,updateCard,create}=await setup();
+    ctx.msg.messageId='sent';
+    const items=Array.from({length:7},(_,i)=>({...history[0]!,threadId:'demo-'+i,name:'Title '+i,updatedAt:7-i}));
+    ctx.agent.listSessions=async()=>items;
+    ctx.agent.readHistory=vi.fn(async(cwd,id)=>({threadId:id,cwd,status:'idle' as const,updatedAt:2,
+      turns:[{id:'turn',messages:[{role:'assistant' as const,text:'original answer'}]}]}));
+    await text('项目');
+    const menu=send.mock.calls.at(-1)![1].card;
+    expect(JSON.stringify(menu)).not.toMatch(/私聊使用|项目群|已建群/);
+    await click('panel','project '+option(menu,'project',routeToken(alpha.cwd)));
+    const first=updateCard.mock.calls.at(-1)![1];
+    expect(JSON.stringify(first)).toContain('Title 0');
+    expect(JSON.stringify(first)).not.toMatch(/Title 5|demo-0|继续此会话|打开项目群/);
+    expect(ctx.workspaces.isBrowsing(ctx.scope)).toBe(true);
+    await click('panel','page '+panelButton(first,'page'));
+    const second=updateCard.mock.calls.at(-1)![1];
+    expect(JSON.stringify(second)).toContain('Title 5');
+    await click('panel','chat '+panelButton(second,'chat',1));
+    expect(ctx.sessions.resumeFor(ctx.scope,alpha.cwd)).toBe('demo-6');
+    expect(ctx.workspaces.isBrowsing(ctx.scope)).toBe(false);
+    expect(send).toHaveBeenCalledOnce();
+    const card=updateCard.mock.calls.at(-1)![1];
+    expect(JSON.stringify(card)).toContain('original answer');
+    expect(JSON.stringify(card)).toContain('换会话');
+    await click('panel','sessions '+panelButton(card,'sessions'));
+    const fresh=updateCard.mock.calls.at(-1)![1];
+    expect(JSON.stringify(fresh)).toContain('Title 0');
+    await click('panel','create '+panelButton(fresh,'create'));
+    expect(ctx.workspaces.isBrowsing(ctx.scope)).toBe(false);
+    expect(ctx.sessions.getRaw(ctx.scope)).toBeUndefined();
+    expect(JSON.stringify(updateCard.mock.calls.at(-1))).toContain('第一条消息');
+    expect(create).not.toHaveBeenCalled();
+    expect(ctx.agent.run).not.toHaveBeenCalled();
+  });
+
+  it('ignores a late response after switching away and back to the same local project',async()=>{
+    const {ctx,text,click,send,updateCard}=await setup();
+    ctx.msg.messageId='sent';
+    await text('项目');
+    const entry=send.mock.calls.at(-1)![1].card;
+    await click('panel','project '+option(entry,'project',routeToken(alpha.cwd)));
+    const first=updateCard.mock.calls.at(-1)![1];
+    let release!:(items:SessionSummary[])=>void;
+    const slow=new Promise<SessionSummary[]>(resolve=>{release=resolve});
+    const list=vi.fn(async()=>history).mockReturnValueOnce(slow);
+    ctx.agent.listSessions=list;
+    const opening=click('panel','chat '+panelButton(first,'chat'));
+    await vi.waitFor(()=>expect(list).toHaveBeenCalled());
+    await click('panel','project '+option(first,'project',routeToken(beta.cwd)));
+    const next=updateCard.mock.calls.at(-1)![1];
+    await click('panel','project '+option(next,'project',routeToken(alpha.cwd)));
+    release(history);
+    await opening;
+    expect(ctx.workspaces.isBrowsing(ctx.scope)).toBe(true);
+    expect(ctx.sessions.getRaw(ctx.scope)).toBeUndefined();
+    expect(ctx.agent.run).not.toHaveBeenCalled();
+  });
+
+  it.each([false,true])('selects a remote title with the correct DM grant (read-only %s)',async readOnly=>{
+    const {ctx,text,click,send,updateCard,adapter,first,create,list}=await setupRemote();
+    ctx.msg.messageId='sent';
+    Object.assign(adapter, {
+      listHistorySessions:vi.fn(async()=>[{...history[0]!,cwd:first.cwd}]),
+      readHistory:vi.fn(async(cwd:string,id:string)=>({threadId:id,cwd,status:'idle',updatedAt:4,
+        turns:[{id:'turn',messages:[{role:'assistant',text:'server reply'}]}]})),
+    });
+    if(readOnly) list.mockRejectedValueOnce(Object.assign(Error('受限沙箱'),{name:'RemoteAccessError'}));
+    await text('项目');
+    const entry=send.mock.calls.at(-1)![1].card;
+    await click('panel','host '+option(entry,'host',first.hostId!));
+    const host=updateCard.mock.calls.at(-1)![1];
+    await click('panel','project '+option(host,'project',routeToken(first.cwd)));
+    const choices=updateCard.mock.calls.at(-1)![1];
+    expect(ctx.workspaces.remoteEnabled(ctx.scope,first.cwd)).toBe(false);
+    expect(ctx.workspaces.isBrowsing(ctx.scope)).toBe(true);
+    expect(!!panelButton(choices,'create')).toBe(!readOnly);
+    await click('panel','chat '+panelButton(choices,'chat'));
+    expect(ctx.workspaces.remoteEnabled(ctx.scope,first.cwd)).toBe(!readOnly);
+    expect(ctx.workspaces.isBrowsing(ctx.scope)).toBe(readOnly);
+    expect(ctx.sessions.resumeFor(ctx.scope,first.cwd)).toBe(readOnly?undefined:'t1');
+    expect(JSON.stringify(updateCard.mock.calls.at(-1))).toContain('server reply');
+    expect(create).not.toHaveBeenCalled();
+    expect(ctx.agent.run).not.toHaveBeenCalled();
+  });
 
   it.each(['preview', 'no-sandbox'])('reads history without granting work permissions (%s)', async mode => {
     const {ctx, text, click, send, updateCard, first, list, adapter} = await setupRemote();

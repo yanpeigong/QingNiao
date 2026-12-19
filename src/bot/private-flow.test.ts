@@ -76,12 +76,16 @@ it('checks owner, card selection, DM resume, read-only archive, private topic an
   await choose(original,1);
   expect(workspaces.selectedHost('oc_dm')).toBe(HOSTS[1]);
   expect(select('project').options).toHaveLength(ROUTES.filter(r=>hostForRoute(r)===HOSTS[1]).length);
+  const remotePath=routeForToken(select('project').options[0].value.split(':')[1])!;
+  routeAgent.mockReturnValueOnce({...agent, listSessions:async()=>[{...thread,cwd:remotePath}]});
   await choose(select('project'),0);
   const picked=JSON.stringify(panel());
-  expect(picked).toContain('创建项目群');
-  expect(picked).toContain('私聊使用');
-  expect(picked).toContain('只读预览');
-  expect(workspaces.cwdFor('oc_dm')).toBeUndefined();
+  expect(picked).not.toMatch(/创建项目群|私聊使用|只读预览/);
+  expect(picked).toContain('panel.chat');
+  expect(picked).toContain('sample');
+  expect(workspaces.cwdFor('oc_dm')).toBe(remotePath);
+  expect(workspaces.isBrowsing('oc_dm')).toBe(true);
+  expect(workspaces.remoteEnabled('oc_dm', remotePath)).toBe(false);
   await choose(original,0);
   expect(workspaces.selectedHost('oc_dm')).toBe(HOSTS[1]);
   expect(JSON.stringify(panel())).toContain('最新选择');
@@ -592,6 +596,8 @@ it('permits repeat navigation while retaining long-lived SDK deduplication for I
   const nav=[prefix+'{"cmd":"sessions"}',prefix+'{"cmd":"sessions.page","arg":"1"}',
     prefix+'{"cmd":"new"}',prefix+'{"cmd":"remote.action","arg":"token new"}',
     prefix+'{"cmd":"panel.work"}',prefix+'{"cmd":"panel.preview"}',
+    ...['chat','create','page','switch','retry','sessions','manage','picker']
+      .map(action=>prefix+JSON.stringify({cmd:'panel.'+action})),
     'card:om_msg:ou_me:select_static|panel_host|rev:host|""'];
   const blocked=['om_msg',prefix+'{"cmd":"panel.group"}',prefix+'{"cmd":"task.stop","arg":"running"}',prefix+'{"__omp_ui":true,"action":"accept"}'];
   vi.useFakeTimers();
@@ -826,5 +832,109 @@ it('keeps a bound local topic reply in its session without forwarding the histor
     await msg('normal topic request',{chatId,chatType:'group',threadId,rootId,replyToMessageId:'om_history'});
     await vi.waitFor(() => expect(localRun).toHaveBeenCalledTimes(1), {timeout:2200});
     expect(localRun.mock.calls[0]![0]).toMatchObject({cwd,sessionId:'bound',prompt:'normal topic request'});
+  } finally {await close();}
+});
+
+it('keeps DM commands available during browsing and blocks text even if selection completes during intake', async () => {
+  const {workspaces,dm,msg,taskStore,sessions,localRun,run,first,close} = await privateRemoteContext();
+  const prompt = '请先点一个会话标题或「新会话」，再发送消息。';
+  const cwd = PROJECT_ROOTS[0]!;
+  try {
+    workspaces.browse(dm,cwd);
+    await msg('/help');
+    expect(io.send.mock.calls.at(-1)?.[1]?.markdown).toContain('/sessions');
+    expect(workspaces.isBrowsing(dm)).toBe(true);
+    const early = msg('before choosing');
+    workspaces.setReady(dm,cwd);
+    await early;
+    expect(io.send.mock.calls.at(-1)?.[1]?.markdown).toBe(prompt);
+    expect(sessions.getRaw(dm)).toBeUndefined();
+
+    workspaces.selectHost(dm,first.hostId!);
+    workspaces.browse(dm,first.cwd);
+    workspaces.enableRemote(dm,first.cwd);
+    await msg('server text while browsing');
+    expect(io.send.mock.calls.at(-1)?.[1]?.markdown).toBe(prompt);
+    expect(taskStore.list()).toHaveLength(0);
+    sessions.set(dm,'selected',first.cwd);
+    workspaces.setReady(dm,first.cwd);
+    await msg('intended request');
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1),{timeout:2200});
+    expect(run.mock.calls[0]?.[0]).toMatchObject({cwd:first.cwd,sessionId:'selected',prompt:'intended request'});
+    expect(localRun).not.toHaveBeenCalled();
+  } finally {await close();}
+});
+
+it('drops queued local and remote DM text after a same-directory reselection', async () => {
+  const {workspaces,dm,msg,taskStore,sessions,localRun,run,first,settle,close} = await privateRemoteContext();
+  try {
+    for (const project of [{cwd:PROJECT_ROOTS[0]!,hostId:'local'},first]) {
+      workspaces.selectHost(dm,project.hostId!);
+      workspaces.setCwd(dm,project.cwd);
+      if (project === first) workspaces.enableRemote(dm,first.cwd);
+      sessions.set(dm,'same-session',project.cwd);
+      await msg('stale request');
+      // No host, directory, grant or session id changed.
+      workspaces.setReady(dm,project.cwd);
+      await settle();
+      expect(io.send.mock.calls.at(-1)?.[1]?.markdown).toContain('本次任务未执行');
+    }
+    expect(localRun).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    expect(taskStore.list()).toHaveLength(0);
+  } finally {await close();}
+});
+
+it('rechecks the DM selection after the last asynchronous project lookup before dispatch', async () => {
+  const {workspaces,dm,msg,taskStore,localRun,close} = await privateRemoteContext();
+  const cwd = PROJECT_ROOTS[0]!;
+  const lookup = vi.spyOn(LocalProjectCatalog.prototype,'get');
+  try {
+    workspaces.setCwd(dm,cwd);
+    await msg('queued before a round trip');
+    lookup.mockImplementationOnce(async projectKey => {
+      workspaces.browse(dm,PROJECT_ROOTS[1]!);
+      workspaces.browse(dm,cwd);
+      workspaces.setReady(dm,cwd);
+      return {cwd,projectKey,name:'Demo'};
+    });
+    await vi.waitFor(() => expect(io.send.mock.calls.at(-1)?.[1]?.markdown).toContain('本次任务未执行'),{timeout:2200});
+    expect(localRun).not.toHaveBeenCalled();
+    expect(taskStore.list()).toHaveLength(0);
+  } finally {lookup.mockRestore(); await close();}
+});
+
+it('opens history on the same DM card, then sends the next text to exactly that remote session', async () => {
+  const {dm, owner, msg, handlers, workspaces, run, localRun, first, close} = await privateRemoteContext();
+  routeAgent.mockImplementation((_local:any,cwd:string)=>({
+    run, listSessions:async()=>[{cwd,status:'idle',name:'Pick this title',preview:'',threadId:'t-remote',updatedAt:1}],
+    readHistory:async(path:string,id:string)=>({cwd:path,threadId:id,status:'idle',updatedAt:1,
+      turns:[{id:'one',messages:[{role:'assistant',text:'older reply'}]}]}),
+  }));
+  try {
+    await msg('项目');
+    const carrier=(await io.send.mock.results.at(-1)!.value).messageId;
+    const panel=()=>io.updateCard.mock.calls.at(-1)?.[1]??io.send.mock.calls.at(-1)?.[1].card;
+    const choose=async(name:string,id:string)=>{
+      const box=panel().body.elements.find((e:any)=>e.name==='panel_'+name);
+      const option=box.options.find((x:any)=>x.value.endsWith(':'+id)).value;
+      await handlers.cardAction({chatId:dm,messageId:carrier,operator:{openId:owner},
+        action:{name:box.name,tag:'select_static',value:box.behaviors[0].value,option}});
+    };
+    await choose('host',first.hostId!);
+    await choose('project',routeToken(first.cwd));
+    const title=panel().body.elements.find((e:any)=>e.text?.content==='Pick this title');
+    const action={tag:'button',value:title.behaviors[0].value};
+    await handlers.cardAction({chatId:dm,messageId:carrier,operator:{openId:'ou_other'},action});
+    expect(workspaces.isBrowsing(dm)).toBe(true);
+    await handlers.cardAction({chatId:dm,messageId:carrier,operator:{openId:owner},action});
+    expect(io.updateCard.mock.calls.at(-1)?.[0]).toBe(carrier);
+    expect(JSON.stringify(panel())).toContain('older reply');
+    expect(io.send).toHaveBeenCalledOnce();
+    expect(run).not.toHaveBeenCalled();
+    await msg('next question');
+    await vi.waitFor(()=>expect(run).toHaveBeenCalledTimes(1),{timeout:2200});
+    expect(run.mock.calls[0]?.[0]).toMatchObject({cwd:first.cwd,sessionId:'t-remote',prompt:'next question'});
+    expect(localRun).not.toHaveBeenCalled();
   } finally {await close();}
 });

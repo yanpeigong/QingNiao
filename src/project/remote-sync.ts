@@ -12,7 +12,7 @@ export type FetchTitles = (host:string, root:string) => Promise<{items:string[];
 const limit = 500;
 const pending = new Map<string,Promise<RemoteResult>>();
 
-function localAccount() {
+export function localAccount() {
   const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
   const db=new DatabaseSync(join(homedir(),'.codex','state_5.sqlite'), {readOnly:true,timeout:300});
   try {

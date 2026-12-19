@@ -1,6 +1,6 @@
 # Feishu Codex Bridge
 
-This private fork supports one Feishu user and read-only SSH project and session title updates. See [private installation notes](README.md) before using the upstream instructions below.
+This private fork supports one Feishu user, read-only SSH previews and project-scoped remote Codex tasks from the owner’s private chat. See [private installation notes](README.md) before using the upstream instructions below.
 
 [![CI](https://github.com/lengjingxu/feishu-codex-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/lengjingxu/feishu-codex-bridge/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/lengjingxu/feishu-codex-bridge/actions/workflows/codeql.yml/badge.svg)](https://github.com/lengjingxu/feishu-codex-bridge/actions/workflows/codeql.yml)

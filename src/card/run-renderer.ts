@@ -18,10 +18,13 @@ type Group = ToolGroup | TextGroup;
 export interface RunCardOptions {
   sessionActions?: boolean;
   taskId?: string;
+  remoteHost?: string;
 }
 
 export function renderCard(state: RunState, options: RunCardOptions = {}): object {
   const elements: object[] = [];
+
+  if (options.remoteHost) elements.push(noteMd('服务器 · ' + options.remoteHost));
 
   if (state.reasoning.content) {
     elements.push(reasoningPanel(state.reasoning.content, state.reasoning.active));
@@ -55,7 +58,7 @@ export function renderCard(state: RunState, options: RunCardOptions = {}): objec
     const usage = usagePanel(state, options.sessionActions === true);
     if (usage) elements.push(usage);
     if (state.footer) elements.push(footerStatus(state.footer));
-    elements.push(stopButton());
+    elements.push(stopButton(options.remoteHost ? options.taskId : undefined));
   } else if (state.terminal === 'done') {
     elements.push(completionEvidence(state, options.taskId));
     if (state.sessionId && options.sessionActions) elements.push(completionActions(state));
@@ -192,12 +195,12 @@ function noteMd(content: string): object {
   return { tag: 'markdown', content, text_size: 'notation' };
 }
 
-function stopButton(): object {
+function stopButton(taskId?: string): object {
   return {
     tag: 'button',
     text: { tag: 'plain_text', content: '终止任务' },
     type: 'danger',
-    behaviors: [{ type: 'callback', value: { cmd: 'stop' } }],
+    behaviors: [{ type: 'callback', value: taskId ? { cmd: 'task.stop', arg: taskId } : { cmd: 'stop' } }],
   };
 }
 

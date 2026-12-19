@@ -1,3 +1,4 @@
+import type { RemoteEndpoint } from './remote-endpoint';
 import { randomUUID } from 'node:crypto';
 import type { AgentAdapter, AgentAdditionalContext, AgentEvent, AgentRun, AgentRunOptions, AgentUiResponse } from '../types';
 import { log } from '../../core/logger';
@@ -47,6 +48,7 @@ interface PendingUi {
 export interface CodexAdapterOptions {
   privateTest?: boolean;
   binary?: string;
+  remote?: RemoteEndpoint;
 }
 
 interface ThreadResponse {
@@ -64,7 +66,7 @@ export class CodexAdapter implements AgentAdapter {
   private defaultModelPromise?: Promise<string | undefined>;
 
   constructor(opts: CodexAdapterOptions = {}) {
-    this.client = new CodexAppServerClient(opts.binary, opts.privateTest);
+    this.client = new CodexAppServerClient(opts.binary, opts.privateTest, opts.remote);
   }
 
   async isAvailable(): Promise<boolean> {
@@ -340,6 +342,7 @@ export class CodexAdapter implements AgentAdapter {
     let stopped = false;
     let settled = false;
     let unsubscribe: (() => void) | undefined;
+    let unsubscribeDisconnect: (() => void) | undefined;
     let unsubscribeRequests: (() => void) | undefined;
     let exitResolve!: () => void;
     const exited = new Promise<void>((resolve) => { exitResolve = resolve; });
@@ -349,6 +352,8 @@ export class CodexAdapter implements AgentAdapter {
       settled = true;
       unsubscribe?.();
       unsubscribeRequests?.();
+      unsubscribeDisconnect?.();
+      pendingUi.clear();
       queue.close();
       exitResolve();
     };
@@ -379,7 +384,7 @@ export class CodexAdapter implements AgentAdapter {
           });
           turnId = turn.turn?.id ?? turn.id;
         } catch (err) {
-          if (!stopped) queue.push({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+          if (!stopped && !settled) queue.push({ type: 'error', message: err instanceof Error ? err.message : String(err) });
           finish();
         }
       })();
@@ -408,6 +413,10 @@ export class CodexAdapter implements AgentAdapter {
         return;
       }
       if (params.threadId !== threadId) return;
+      if (client.remote && turnId) {
+        const itemTurn=params.turnId ?? (params.turn as {id?:string} | undefined)?.id;
+        if (itemTurn && itemTurn!==turnId) return;
+      }
       if (message.method === 'item/agentMessage/delta') {
         const delta = typeof params.delta === 'string' ? params.delta : '';
         if (delta) queue.push({ type: 'text', delta });
@@ -496,6 +505,15 @@ export class CodexAdapter implements AgentAdapter {
       const params = message.params ?? {};
       if (params.threadId !== threadId) return;
       const supported = new Set(['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval', 'item/tool/requestUserInput']);
+      if(client.remote && (!threadId || (turnId && params.turnId && turnId!==params.turnId) ||
+         !supported.has(message.method) || JSON.stringify(params.permissions ?? {}).length>2600 ||
+         String(params.command??'').length>2600 ||
+         (Array.isArray(params.questions) && params.questions.some(q=>q?.isSecret)))) {
+        queue.push({type:'error',message:'远程审批内容无法完整安全地显示，已拒绝本次请求。'});
+        if(threadId && turnId) void client.request('turn/interrupt',{threadId,turnId}).catch(()=>{});
+        finish();
+        return;
+      }
       if (!supported.has(message.method)) {
         queue.push({ type: 'error', message: `Codex 发出了暂不支持的交互请求：${message.method}` });
         return;
@@ -525,7 +543,9 @@ export class CodexAdapter implements AgentAdapter {
         queue.push({ type: 'error', message: 'Codex 的输入请求没有可用问题。' });
         return;
       }
-      const command = typeof params.command === 'string' ? `\n\n即将执行：\n\`${params.command}\`` : '';
+      const command = client.remote && typeof params.command === 'string'
+        ? '\n\n即将执行的命令\n\n' + JSON.stringify(params.command).replace(/[<>`]/g,c => '\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'))
+        : typeof params.command === 'string' ? `\n\n即将执行：\n\`${params.command}\`` : '';
       const reason = typeof params.reason === 'string' && params.reason ? `\n\n原因：${params.reason}` : '';
       const grantRoot = typeof params.grantRoot === 'string' && params.grantRoot
         ? `\n\n写入范围：\n\`${params.grantRoot}\``
@@ -582,7 +602,7 @@ export class CodexAdapter implements AgentAdapter {
         request: {
           id: requestId,
           method: 'approval',
-          title: 'Codex 需要你的确认',
+          title: client.remote ? '审批 · '+client.remote.root : 'Codex 需要你的确认',
           message: `${command}${reason}${grantRoot}${permissionSummary}`.trim() || 'Codex 请求继续执行。',
           decisions,
         },
@@ -593,6 +613,10 @@ export class CodexAdapter implements AgentAdapter {
       try {
         await this.client.ensureStarted();
         if (stopped) return;
+        if(client.remote) unsubscribeDisconnect=client.onDisconnect(()=>{
+          if(!settled && !stopped) queue.push({type:'error',message:'SSH 连接已断开，远端任务状态未知。请检查服务器上的会话，任务不会自动重发。'});
+          finish();
+        });
         unsubscribe = this.client.onNotification(handleNotification);
         unsubscribeRequests = this.client.onServerRequest(handleServerRequest);
         effectiveModel = opts.model ?? (opts.sessionId ? await this.resolveDefaultModel() : undefined);
@@ -634,7 +658,7 @@ export class CodexAdapter implements AgentAdapter {
         turnId = turn.turn?.id ?? turn.id;
         if (stopped && turnId) await client.request('turn/interrupt', {threadId, turnId}).catch(() => {});
       } catch (err) {
-        if (!stopped) queue.push({ type: 'error', message: err instanceof Error ? err.message : String(err) });
+        if (!stopped && !settled) queue.push({ type: 'error', message: err instanceof Error ? err.message : String(err) });
         finish();
       }
     };
@@ -654,6 +678,15 @@ export class CodexAdapter implements AgentAdapter {
         if (!pending || settled) return false;
         if (client.privateTest && pending.choices && !('cancelled' in response)) {
           if (!('decision' in response) || !pending.choices.includes(response.decision)) return false;
+        }
+        if (client.remote && !('cancelled' in response)) {
+          try {client.remote.verify();} catch {
+            pendingUi.delete(requestId);
+            queue.push({type:'error',message:'远程项目登记已变化，已拒绝本次审批。请核对任务状态。'});
+            if(threadId && turnId) void client.request('turn/interrupt',{threadId,turnId}).catch(()=>{});
+            finish();
+            return false;
+          }
         }
         pendingUi.delete(requestId);
         if (pending.method === 'item/tool/requestUserInput' && pending.questionIds) {

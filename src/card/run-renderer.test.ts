@@ -3,6 +3,13 @@ import { renderCard } from './run-renderer';
 import { initialState, reduce } from './run-state';
 
 describe('run completion evidence card', () => {
+  it('pins the remote stop button to this exact task and displays the server name', () => {
+    const remote = JSON.stringify(renderCard(initialState, { remoteHost: 'demo-a', taskId: 'task_123' }));
+    expect(remote).toContain('服务器 · demo-a');
+    expect(remote).toContain(JSON.stringify({cmd: 'task.stop', arg: 'task_123'}));
+    expect(JSON.stringify(renderCard(initialState, { taskId: 'task_123' }))).toContain(JSON.stringify({cmd: 'stop'}));
+  });
+
   it('shows context warning while running and acceptance actions after completion', () => {
     let state = reduce(initialState, { type: 'system', sessionId: 'thread-1' });
     state = reduce(state, {

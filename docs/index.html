@@ -1,0 +1,1451 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="oklch(96% 0.02 95)">
+  <meta name="description" content="把本机 Codex 接入飞书。一个项目一个群，一个会话一个话题，支持流式进度、审批和远程继续。">
+  <meta property="og:title" content="Feishu Codex Bridge">
+  <meta property="og:description" content="离开电脑，也能继续本机 Codex。开源、本地优先、无需公网 Webhook。">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%2307392b'/%3E%3Cpath d='M17 19h31v8H26v7h18v8H26v10h-9z' fill='%23d7f94a'/%3E%3C/svg%3E">
+  <title>Feishu Codex Bridge · 在飞书里继续本机 Codex</title>
+  <style>
+    :root {
+      --paper: oklch(96% 0.02 95);
+      --paper-deep: oklch(91% 0.035 94);
+      --ink: oklch(24% 0.03 155);
+      --muted: oklch(48% 0.025 155);
+      --green: oklch(36% 0.1 155);
+      --green-deep: oklch(25% 0.07 155);
+      --lime: oklch(90% 0.18 120);
+      --orange: oklch(67% 0.18 43);
+      --sky: oklch(82% 0.08 220);
+      --line: oklch(24% 0.03 155 / 16%);
+      --soft-line: oklch(24% 0.03 155 / 9%);
+      --focus: oklch(61% 0.18 43);
+      --shadow: 0 24px 60px oklch(24% 0.03 155 / 12%);
+      --ease-out: cubic-bezier(.16, 1, .3, 1);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: var(--paper);
+      font-family: "Avenir Next", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      text-rendering: optimizeLegibility;
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      z-index: -2;
+      background-image:
+        linear-gradient(var(--soft-line) 1px, transparent 1px),
+        linear-gradient(90deg, var(--soft-line) 1px, transparent 1px);
+      background-size: 42px 42px;
+      mask-image: linear-gradient(to bottom, black, transparent 72%);
+      pointer-events: none;
+    }
+    a { color: inherit; }
+    button { font: inherit; }
+    :focus-visible { outline: 3px solid var(--focus); outline-offset: 4px; }
+    .shell { width: min(1200px, calc(100% - 48px)); margin: 0 auto; }
+
+    nav {
+      min-height: 76px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 24px;
+      border-bottom: 1px solid var(--line);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      text-decoration: none;
+      font-weight: 800;
+      letter-spacing: -.025em;
+    }
+    .brand-mark {
+      width: 34px;
+      height: 34px;
+      display: grid;
+      place-items: center;
+      border-radius: 11px 4px 11px 4px;
+      color: var(--lime);
+      background: var(--green-deep);
+      font-size: 14px;
+      transform: rotate(-4deg);
+    }
+    .nav-links { display: flex; align-items: center; gap: 24px; }
+    .nav-link { color: var(--muted); text-decoration: none; font-size: 14px; font-weight: 650; }
+    .nav-link:hover { color: var(--ink); }
+    .github-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 14px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      text-decoration: none;
+      font-size: 14px;
+      font-weight: 760;
+      background: var(--paper);
+    }
+
+    .hero {
+      min-height: 760px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.08fr) minmax(380px, .92fr);
+      gap: clamp(48px, 7vw, 96px);
+      align-items: center;
+      padding: clamp(76px, 10vw, 132px) 0 96px;
+    }
+    .kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      margin: 0 0 26px;
+      font-size: 14px;
+      font-weight: 780;
+      color: var(--green);
+    }
+    .kicker::before {
+      content: "";
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--orange);
+      box-shadow: 17px 0 0 var(--lime);
+      margin-right: 13px;
+    }
+    h1 {
+      max-width: 760px;
+      margin: 0;
+      font-size: clamp(58px, 8vw, 112px);
+      line-height: .94;
+      letter-spacing: -.072em;
+      font-weight: 850;
+    }
+    h1 strong {
+      display: block;
+      color: var(--green);
+      font-weight: inherit;
+    }
+    .hero-copy {
+      max-width: 660px;
+      margin: 30px 0 0;
+      color: var(--muted);
+      font-size: clamp(18px, 2vw, 21px);
+      line-height: 1.72;
+    }
+    .hero-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 36px; }
+    .button {
+      appearance: none;
+      border: 1px solid var(--ink);
+      border-radius: 12px;
+      padding: 14px 20px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      background: var(--ink);
+      color: var(--paper);
+      text-decoration: none;
+      cursor: pointer;
+      font-weight: 780;
+      box-shadow: 0 0 0 var(--lime);
+      transition: transform .24s var(--ease-out), box-shadow .24s var(--ease-out);
+    }
+    .button:hover { transform: translate(-3px, -3px); box-shadow: 6px 6px 0 var(--lime); }
+    .button.secondary { background: transparent; color: var(--ink); }
+    .micro-proof {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 9px 20px;
+      margin-top: 28px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .micro-proof span::before { content: "✓"; margin-right: 7px; color: var(--green); font-weight: 900; }
+
+    .bridge-visual {
+      position: relative;
+      min-height: 540px;
+      display: grid;
+      align-content: center;
+    }
+    .bridge-visual::before {
+      content: "";
+      position: absolute;
+      width: 310px;
+      height: 310px;
+      right: -30px;
+      top: 28px;
+      border-radius: 49% 51% 38% 62% / 57% 36% 64% 43%;
+      background: var(--lime);
+      transform: rotate(8deg);
+    }
+    .chat-window {
+      position: relative;
+      width: min(100%, 460px);
+      margin-left: auto;
+      border: 1px solid var(--line);
+      border-radius: 26px 9px 26px 9px;
+      background: oklch(98% 0.012 95);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      transform: rotate(1.5deg);
+    }
+    .chat-head {
+      padding: 16px 18px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid var(--line);
+      font-size: 13px;
+      font-weight: 780;
+    }
+    .chat-head span:last-child { color: var(--green); }
+    .topic-path {
+      padding: 14px 18px;
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      border-bottom: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .topic-path b { color: var(--ink); }
+    .messages { padding: 22px 18px 26px; display: grid; gap: 14px; }
+    .bubble {
+      max-width: 88%;
+      padding: 13px 15px;
+      border-radius: 16px 16px 4px 16px;
+      justify-self: end;
+      background: var(--sky);
+      line-height: 1.55;
+      font-size: 14px;
+    }
+    .agent-reply {
+      max-width: 92%;
+      padding: 16px;
+      border: 1px solid var(--line);
+      border-radius: 4px 16px 16px 16px;
+      background: var(--paper);
+    }
+    .agent-reply strong { display: block; margin-bottom: 9px; font-size: 14px; }
+    .progress-line { height: 7px; border-radius: 999px; background: var(--paper-deep); overflow: hidden; }
+    .progress-line::after { content: ""; display: block; width: 78%; height: 100%; background: var(--green); }
+    .agent-meta { display: flex; justify-content: space-between; gap: 12px; margin-top: 11px; color: var(--muted); font-size: 12px; }
+    .approval {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 12px;
+      align-items: center;
+      padding: 14px 15px;
+      border-radius: 13px;
+      color: var(--paper);
+      background: var(--green-deep);
+      font-size: 13px;
+    }
+    .approval button { border: 0; border-radius: 8px; padding: 8px 11px; background: var(--lime); color: var(--ink); font-weight: 800; }
+    .local-tag {
+      position: absolute;
+      left: -34px;
+      bottom: 44px;
+      padding: 13px 15px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--orange);
+      color: var(--paper);
+      font-size: 13px;
+      font-weight: 800;
+      transform: rotate(-4deg);
+      box-shadow: 8px 8px 0 var(--ink);
+    }
+
+    .proof-band { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+    .proof-row { display: grid; grid-template-columns: 1.15fr 1fr 1fr; }
+    .proof-item { padding: 26px 28px; border-right: 1px solid var(--line); }
+    .proof-item:first-child { padding-left: 0; }
+    .proof-item:last-child { border-right: 0; }
+    .proof-item strong { display: block; font-size: 18px; letter-spacing: -.025em; }
+    .proof-item span { display: block; margin-top: 6px; color: var(--muted); font-size: 13px; line-height: 1.55; }
+
+    .section { padding: clamp(84px, 11vw, 138px) 0; }
+    .section + .section { border-top: 1px solid var(--line); }
+    .section-heading { display: grid; grid-template-columns: .8fr 1.2fr; gap: 48px; margin-bottom: 58px; }
+    .section-heading h2 { margin: 0; font-size: clamp(42px, 6vw, 76px); line-height: 1; letter-spacing: -.055em; }
+    .section-heading p { max-width: 620px; margin: 0; align-self: end; color: var(--muted); line-height: 1.75; }
+
+    .runway { counter-reset: steps; border-top: 1px solid var(--line); }
+    .runway-step {
+      counter-increment: steps;
+      display: grid;
+      grid-template-columns: 110px minmax(220px, .7fr) 1.3fr;
+      gap: 28px;
+      align-items: start;
+      padding: 34px 0;
+      border-bottom: 1px solid var(--line);
+    }
+    .runway-step::before {
+      content: "0" counter(steps);
+      color: var(--orange);
+      font-size: 15px;
+      font-weight: 850;
+    }
+    .runway-step h3 { margin: 0; font-size: 24px; letter-spacing: -.03em; }
+    .runway-step p { max-width: 650px; margin: 0; color: var(--muted); line-height: 1.7; }
+
+    .product-demo {
+      overflow: hidden;
+      border: 1px solid oklch(24% 0.03 155 / 13%);
+      border-radius: 28px;
+      background: oklch(98% 0.008 240);
+      box-shadow: 0 32px 80px oklch(35% 0.04 240 / 14%);
+    }
+    .demo-controls {
+      position: relative;
+      z-index: 2;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 18px;
+      padding: 15px;
+      border-bottom: 1px solid oklch(24% 0.03 155 / 11%);
+      background: oklch(99% 0.006 240);
+    }
+    .demo-step-list {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(118px, 1fr));
+      gap: 5px;
+      min-width: 0;
+    }
+    .demo-step {
+      position: relative;
+      min-width: 0;
+      padding: 12px 13px 14px;
+      border: 0;
+      border-radius: 11px;
+      color: oklch(47% 0.025 245);
+      background: transparent;
+      text-align: left;
+      cursor: pointer;
+      transition: color .28s var(--ease-out), background-color .28s var(--ease-out), transform .28s var(--ease-out);
+    }
+    .demo-step:hover { color: oklch(25% 0.04 245); background: oklch(95% 0.015 240); }
+    .demo-step.is-active {
+      color: oklch(25% 0.04 245);
+      background: oklch(92% 0.035 245);
+      transform: translateY(-1px);
+    }
+    .demo-step span { display: block; }
+    .demo-step-number { margin-bottom: 6px; color: oklch(58% 0.18 255); font-size: 11px; font-weight: 850; }
+    .demo-step-title { overflow: hidden; font-size: 13px; font-weight: 780; text-overflow: ellipsis; white-space: nowrap; }
+    .demo-step::after {
+      content: "";
+      position: absolute;
+      right: 13px;
+      bottom: 7px;
+      left: 13px;
+      height: 2px;
+      border-radius: 999px;
+      background: oklch(58% 0.18 255);
+      transform: scaleX(0);
+      transform-origin: left;
+    }
+    .product-demo[data-playing="true"] .demo-step.is-active::after {
+      animation: demo-progress 4.2s linear both;
+    }
+    .demo-player {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      padding-right: 3px;
+    }
+    .demo-icon-button {
+      width: 38px;
+      height: 38px;
+      display: grid;
+      place-items: center;
+      border: 1px solid oklch(24% 0.03 155 / 12%);
+      border-radius: 50%;
+      color: oklch(31% 0.035 245);
+      background: oklch(98% 0.008 240);
+      cursor: pointer;
+      transition: transform .24s var(--ease-out), background-color .24s var(--ease-out);
+    }
+    .demo-icon-button:hover { transform: translateY(-2px); background: oklch(93% 0.03 245); }
+    .demo-icon-button svg { width: 16px; height: 16px; }
+    .demo-counter {
+      min-width: 54px;
+      color: oklch(48% 0.025 245);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      text-align: center;
+    }
+    .demo-canvas {
+      position: relative;
+      min-height: 650px;
+      display: grid;
+      place-items: center;
+      padding: clamp(22px, 4vw, 48px);
+      overflow: hidden;
+      background:
+        radial-gradient(circle at 16% 14%, oklch(89% 0.07 255 / 70%), transparent 28%),
+        radial-gradient(circle at 86% 82%, oklch(90% 0.11 126 / 56%), transparent 26%),
+        oklch(94% 0.014 240);
+    }
+    .demo-canvas::before,
+    .demo-canvas::after {
+      content: "";
+      position: absolute;
+      border: 1px solid oklch(58% 0.12 255 / 18%);
+      border-radius: 50%;
+      pointer-events: none;
+    }
+    .demo-canvas::before { width: 360px; height: 360px; left: -180px; bottom: -205px; }
+    .demo-canvas::after { width: 220px; height: 220px; top: -112px; right: -88px; }
+    .feishu-window {
+      position: relative;
+      width: min(100%, 990px);
+      height: 560px;
+      overflow: hidden;
+      border: 1px solid oklch(35% 0.035 245 / 18%);
+      border-radius: 18px;
+      background: oklch(99% 0.006 240);
+      box-shadow: 0 28px 70px oklch(30% 0.05 245 / 20%);
+    }
+    .feishu-topbar {
+      height: 42px;
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      padding: 0 14px;
+      border-bottom: 1px solid oklch(35% 0.035 245 / 10%);
+      background: oklch(97% 0.01 240);
+    }
+    .window-dots { display: flex; gap: 6px; }
+    .window-dots i { width: 8px; height: 8px; border-radius: 50%; background: oklch(78% 0.02 245); }
+    .window-dots i:first-child { background: oklch(70% 0.15 35); }
+    .window-dots i:nth-child(2) { background: oklch(79% 0.14 90); }
+    .window-dots i:last-child { background: oklch(73% 0.14 145); }
+    .feishu-topbar strong { color: oklch(42% 0.025 245); font-size: 12px; }
+    .demo-online { justify-self: end; display: flex; align-items: center; gap: 7px; color: oklch(45% 0.08 153); font-size: 11px; font-weight: 720; }
+    .demo-online::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: oklch(67% 0.17 150); }
+    .feishu-scene {
+      height: calc(100% - 42px);
+      display: grid;
+      grid-template-columns: 210px minmax(0, 1fr);
+      animation: scene-in .52s var(--ease-out) both;
+    }
+    .feishu-sidebar {
+      min-width: 0;
+      padding: 14px 10px;
+      border-right: 1px solid oklch(35% 0.035 245 / 9%);
+      background: oklch(96% 0.012 240);
+    }
+    .sidebar-user {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 0 8px 14px;
+      color: oklch(32% 0.035 245);
+      font-size: 12px;
+      font-weight: 780;
+    }
+    .user-avatar,
+    .chat-avatar,
+    .message-avatar {
+      flex: 0 0 auto;
+      display: grid;
+      place-items: center;
+      color: oklch(99% 0.006 240);
+      font-weight: 850;
+    }
+    .user-avatar { width: 28px; height: 28px; border-radius: 9px; background: oklch(58% 0.18 255); font-size: 11px; }
+    .sidebar-label { margin: 13px 9px 7px; color: oklch(56% 0.025 245); font-size: 10px; font-weight: 760; }
+    .chat-row {
+      display: grid;
+      grid-template-columns: 30px minmax(0, 1fr);
+      gap: 9px;
+      align-items: center;
+      padding: 9px;
+      border-radius: 9px;
+      color: oklch(43% 0.03 245);
+      font-size: 12px;
+    }
+    .chat-row.active { color: oklch(27% 0.045 245); background: oklch(89% 0.055 255); font-weight: 760; }
+    .chat-row.new { animation: group-arrives .58s var(--ease-out) both; }
+    .chat-avatar { width: 30px; height: 30px; border-radius: 9px; background: oklch(58% 0.18 255); font-size: 12px; }
+    .chat-avatar.project { background: oklch(38% 0.09 155); }
+    .chat-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .topic-thread {
+      display: grid;
+      grid-template-columns: 22px minmax(0, 1fr);
+      gap: 7px;
+      align-items: center;
+      margin: 4px 0 4px 16px;
+      padding: 8px;
+      border-radius: 8px;
+      color: oklch(28% 0.045 245);
+      background: oklch(88% 0.065 255);
+      font-size: 10px;
+      font-weight: 780;
+      animation: group-arrives .58s var(--ease-out) both;
+    }
+    .topic-thread::before {
+      content: "#";
+      width: 22px;
+      height: 22px;
+      display: grid;
+      place-items: center;
+      border-radius: 7px;
+      color: oklch(99% 0.006 240);
+      background: oklch(58% 0.18 255);
+      font-size: 12px;
+    }
+    .topic-thread span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .feishu-main { min-width: 0; display: grid; grid-template-rows: 58px minmax(0, 1fr); background: oklch(99% 0.006 240); }
+    .conversation-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      padding: 0 22px;
+      border-bottom: 1px solid oklch(35% 0.035 245 / 9%);
+    }
+    .conversation-title strong { display: block; color: oklch(27% 0.04 245); font-size: 14px; }
+    .conversation-title span { display: block; margin-top: 3px; color: oklch(55% 0.025 245); font-size: 10px; }
+    .head-action { padding: 7px 10px; border-radius: 8px; color: oklch(50% 0.15 255); background: oklch(92% 0.035 255); font-size: 11px; font-weight: 780; }
+    .conversation {
+      position: relative;
+      min-height: 0;
+      overflow: hidden;
+      display: grid;
+      grid-template-rows: minmax(0, 1fr) auto;
+    }
+    .message-list {
+      min-height: 0;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      gap: 15px;
+      padding: 22px 28px;
+    }
+    .message-row { display: flex; align-items: flex-start; gap: 10px; animation: bubble-in .52s var(--ease-out) both; }
+    .message-row.user { justify-content: flex-end; animation-delay: .08s; }
+    .message-avatar { width: 30px; height: 30px; border-radius: 10px; background: oklch(32% 0.055 155); font-size: 11px; }
+    .message-avatar.agent { background: oklch(58% 0.18 255); }
+    .message-bubble {
+      max-width: min(78%, 520px);
+      padding: 10px 13px;
+      border-radius: 4px 13px 13px 13px;
+      color: oklch(29% 0.03 245);
+      background: oklch(95% 0.012 240);
+      font-size: 12px;
+      line-height: 1.6;
+    }
+    .message-row.user .message-bubble { border-radius: 13px 4px 13px 13px; background: oklch(88% 0.06 255); font-weight: 700; }
+    .message-name { margin-bottom: 4px; color: oklch(53% 0.04 245); font-size: 10px; font-weight: 760; }
+    .topic-created-notice {
+      align-self: center;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 9px;
+      border-radius: 999px;
+      color: oklch(48% 0.03 245);
+      background: oklch(94% 0.02 245);
+      font-size: 10px;
+      animation: bubble-in .45s var(--ease-out) both;
+    }
+    .topic-created-notice strong { color: oklch(50% 0.14 255); }
+    .project-picker {
+      width: min(100%, 480px);
+      padding: 16px;
+      border: 1px solid oklch(35% 0.035 245 / 12%);
+      border-radius: 13px;
+      background: oklch(99% 0.006 240);
+      box-shadow: 0 12px 30px oklch(35% 0.04 245 / 9%);
+      animation: card-in .58s .16s var(--ease-out) both;
+    }
+    .project-picker h3 { margin: 0; color: oklch(26% 0.04 245); font-size: 14px; letter-spacing: -.01em; }
+    .project-picker > p { margin: 5px 0 13px; color: oklch(53% 0.025 245); font-size: 11px; }
+    .project-choices { display: grid; gap: 6px; }
+    .project-choice {
+      position: relative;
+      display: grid;
+      grid-template-columns: 32px minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 10px;
+      padding: 9px;
+      border: 1px solid oklch(35% 0.035 245 / 9%);
+      border-radius: 9px;
+      color: oklch(31% 0.035 245);
+      background: oklch(98% 0.008 240);
+      font-size: 11px;
+    }
+    .project-choice.selected { border-color: oklch(58% 0.18 255 / 55%); background: oklch(93% 0.035 255); }
+    .project-icon { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 9px; color: oklch(99% 0.006 240); background: oklch(38% 0.09 155); font-size: 10px; font-weight: 850; }
+    .project-choice b { display: block; font-size: 12px; }
+    .project-choice small { display: block; margin-top: 2px; color: oklch(57% 0.02 245); }
+    .choice-arrow { color: oklch(58% 0.18 255); font-size: 16px; }
+    .demo-pointer {
+      position: absolute;
+      right: 44px;
+      bottom: -7px;
+      width: 22px;
+      height: 27px;
+      filter: drop-shadow(0 3px 2px oklch(25% 0.04 245 / 18%));
+      animation: pointer-tap 1.45s .7s var(--ease-out) infinite;
+    }
+    .creation-card,
+    .session-card {
+      width: min(100%, 470px);
+      overflow: hidden;
+      border: 1px solid oklch(35% 0.035 245 / 12%);
+      border-radius: 13px;
+      background: oklch(99% 0.006 240);
+      box-shadow: 0 12px 30px oklch(35% 0.04 245 / 9%);
+      animation: card-in .58s .14s var(--ease-out) both;
+    }
+    .creation-card { padding: 16px; }
+    .success-mark { width: 34px; height: 34px; display: grid; place-items: center; margin-bottom: 11px; border-radius: 50%; color: oklch(99% 0.006 240); background: oklch(64% 0.16 151); font-weight: 900; }
+    .creation-card h3, .session-card h3 { margin: 0; color: oklch(26% 0.04 245); font-size: 14px; }
+    .creation-card p { margin: 6px 0 12px; color: oklch(52% 0.025 245); font-size: 11px; line-height: 1.55; }
+    .open-group { display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px; border-radius: 8px; color: oklch(99% 0.006 240); background: oklch(58% 0.18 255); font-size: 11px; font-weight: 780; }
+    .topic-empty {
+      flex: 1;
+      display: grid;
+      place-items: center;
+      padding-bottom: 10px;
+      text-align: center;
+    }
+    .topic-empty-mark { width: 58px; height: 58px; display: grid; place-items: center; margin: 0 auto 14px; border-radius: 18px 7px 18px 7px; color: oklch(58% 0.18 255); background: oklch(91% 0.04 255); font-size: 24px; font-weight: 850; transform: rotate(-3deg); }
+    .topic-empty h3 { margin: 0; color: oklch(31% 0.035 245); font-size: 15px; }
+    .topic-empty p { max-width: 330px; margin: 7px auto 0; color: oklch(55% 0.025 245); font-size: 11px; line-height: 1.55; }
+    .composer {
+      margin: 0 24px 20px;
+      padding: 11px 12px;
+      border: 1px solid oklch(58% 0.18 255 / 42%);
+      border-radius: 12px;
+      background: oklch(99% 0.006 240);
+      box-shadow: 0 0 0 3px oklch(58% 0.18 255 / 9%);
+      animation: composer-in .46s .1s var(--ease-out) both;
+    }
+    .composer-label { display: flex; justify-content: space-between; color: oklch(55% 0.025 245); font-size: 10px; }
+    .typed-line { width: max-content; max-width: calc(100% - 8px); margin-top: 9px; overflow: hidden; color: oklch(28% 0.035 245); font-size: 12px; font-weight: 680; white-space: nowrap; clip-path: inset(0 100% 0 0); animation: type-reveal 1.2s .45s steps(18, end) forwards; }
+    .typed-line::after { content: ""; display: inline-block; width: 1px; height: 1.15em; margin-left: 2px; vertical-align: -2px; background: oklch(58% 0.18 255); animation: caret-blink .8s infinite; }
+    .composer-actions { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; color: oklch(55% 0.025 245); font-size: 10px; }
+    .send-topic { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; color: oklch(99% 0.006 240); background: oklch(58% 0.18 255); font-size: 14px; animation: send-pulse 1.4s 1.7s var(--ease-out) both; }
+    .session-head { padding: 14px 15px 12px; background: oklch(94% 0.025 255); }
+    .session-head-row { display: flex; justify-content: space-between; gap: 12px; align-items: center; }
+    .session-badge { display: inline-flex; align-items: center; gap: 5px; color: oklch(45% 0.11 154); font-size: 10px; font-weight: 800; }
+    .session-badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: oklch(64% 0.16 151); }
+    .session-head p { margin: 6px 0 0; color: oklch(53% 0.025 245); font-size: 10px; }
+    .session-body { padding: 14px 15px 15px; }
+    .session-event { display: flex; justify-content: space-between; gap: 16px; color: oklch(42% 0.03 245); font-size: 11px; }
+    .session-event span:last-child { color: oklch(57% 0.025 245); }
+    .session-progress { height: 5px; margin-top: 11px; overflow: hidden; border-radius: 999px; background: oklch(90% 0.02 245); }
+    .session-progress::after { content: ""; display: block; width: 64%; height: 100%; border-radius: inherit; background: oklch(58% 0.18 255); transform-origin: left; animation: progress-grow 1.1s .35s var(--ease-out) both; }
+    .composer-static {
+      margin: 0 24px 20px;
+      padding: 11px 13px;
+      border: 1px solid oklch(35% 0.035 245 / 12%);
+      border-radius: 11px;
+      color: oklch(60% 0.022 245);
+      background: oklch(98% 0.008 240);
+      font-size: 11px;
+    }
+    .demo-caption {
+      position: absolute;
+      right: clamp(34px, 5vw, 72px);
+      bottom: 18px;
+      left: clamp(34px, 5vw, 72px);
+      z-index: 2;
+      display: flex;
+      justify-content: space-between;
+      gap: 22px;
+      color: oklch(41% 0.03 245);
+      font-size: 11px;
+      pointer-events: none;
+    }
+    .demo-caption strong { color: oklch(26% 0.04 245); }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    @keyframes demo-progress { to { transform: scaleX(1); } }
+    @keyframes scene-in { from { opacity: 0; transform: translateY(14px) scale(.992); } }
+    @keyframes bubble-in { from { opacity: 0; transform: translateY(10px); } }
+    @keyframes card-in { from { opacity: 0; transform: translateY(14px) scale(.985); } }
+    @keyframes group-arrives { from { opacity: 0; transform: translateX(-10px); } }
+    @keyframes composer-in { from { opacity: 0; transform: translateY(12px); } }
+    @keyframes type-reveal { to { clip-path: inset(0 0 0 0); } }
+    @keyframes caret-blink { 50% { opacity: 0; } }
+    @keyframes pointer-tap {
+      0%, 28% { opacity: 0; transform: translate(12px, 14px) scale(1.06); }
+      42%, 64% { opacity: 1; transform: translate(0, 0) scale(1); }
+      53% { transform: translate(0, 2px) scale(.9); }
+      82%, 100% { opacity: 0; transform: translate(-4px, -6px) scale(1); }
+    }
+    @keyframes send-pulse {
+      0% { transform: scale(1); }
+      45% { transform: scale(.9); }
+      70% { transform: scale(1.08); box-shadow: 0 0 0 7px oklch(58% 0.18 255 / 13%); }
+      100% { transform: scale(1); box-shadow: 0 0 0 0 transparent; }
+    }
+    @keyframes progress-grow { from { transform: scaleX(.08); } to { transform: scaleX(1); } }
+
+    .agent-task {
+      margin-top: 54px;
+      display: grid;
+      grid-template-columns: minmax(260px, .68fr) minmax(0, 1.32fr);
+      background: var(--green-deep);
+      color: var(--paper);
+      border-radius: 30px 8px 30px 8px;
+      overflow: hidden;
+    }
+    .task-intro { padding: clamp(30px, 5vw, 58px); }
+    .task-intro h3 { margin: 0; font-size: clamp(30px, 4vw, 46px); letter-spacing: -.045em; }
+    .task-intro p { margin: 20px 0 0; color: oklch(90% 0.02 95 / 70%); line-height: 1.7; }
+    .task-panel { padding: clamp(24px, 4vw, 44px); background: oklch(20% 0.045 155); }
+    .task-panel pre {
+      min-height: 260px;
+      margin: 0;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      color: oklch(90% 0.03 120);
+      font: 500 13px/1.75 ui-monospace, "SFMono-Regular", Consolas, monospace;
+    }
+    .task-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 22px; }
+    .copy-button { border-color: var(--lime); background: var(--lime); color: var(--ink); }
+    .copy-status { min-height: 20px; color: oklch(88% 0.03 95 / 72%); font-size: 13px; }
+
+    .permission-layout { display: grid; grid-template-columns: 1fr 1fr; gap: 56px; align-items: start; }
+    .permission-copy h2 { margin: 0; font-size: clamp(44px, 6vw, 74px); line-height: 1; letter-spacing: -.055em; }
+    .permission-copy > p { max-width: 570px; margin: 28px 0 0; color: var(--muted); line-height: 1.75; }
+    .permission-list { margin: 34px 0 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+    .permission-list li { display: flex; gap: 14px; padding: 17px 0; border-bottom: 1px solid var(--line); line-height: 1.55; }
+    .permission-list li::before { content: "↳"; color: var(--orange); font-weight: 900; }
+    .official-flow {
+      padding: clamp(30px, 5vw, 56px);
+      border-radius: 8px 30px 8px 30px;
+      background: var(--lime);
+      transform: rotate(.7deg);
+    }
+    .official-flow h3 { margin: 0; font-size: 30px; letter-spacing: -.035em; }
+    .qr-shape {
+      width: 150px;
+      aspect-ratio: 1;
+      margin: 32px 0;
+      border: 12px solid var(--paper);
+      background:
+        linear-gradient(90deg, var(--ink) 25%, transparent 25% 50%, var(--ink) 50% 75%, transparent 75%),
+        linear-gradient(var(--ink) 25%, transparent 25% 50%, var(--ink) 50% 75%, transparent 75%);
+      background-size: 44px 44px;
+      box-shadow: 8px 8px 0 var(--green);
+    }
+    .official-flow ol { margin: 0; padding-left: 22px; display: grid; gap: 12px; line-height: 1.55; }
+    .official-flow a { display: inline-block; margin-top: 26px; font-weight: 800; }
+
+    .security {
+      color: var(--paper);
+      background: var(--green-deep);
+      border-radius: 36px 10px 36px 10px;
+      padding: clamp(34px, 7vw, 84px);
+      display: grid;
+      grid-template-columns: 1.1fr .9fr;
+      gap: 60px;
+    }
+    .security h2 { margin: 0; font-size: clamp(42px, 6vw, 74px); line-height: 1; letter-spacing: -.055em; }
+    .security p { color: oklch(90% 0.02 95 / 68%); line-height: 1.75; }
+    .boundary { display: grid; align-content: center; gap: 0; border-top: 1px solid oklch(96% 0.02 95 / 20%); }
+    .boundary div { padding: 18px 0; border-bottom: 1px solid oklch(96% 0.02 95 / 20%); }
+    .boundary strong { display: block; color: var(--lime); }
+    .boundary span { display: block; margin-top: 5px; color: oklch(90% 0.02 95 / 62%); font-size: 13px; line-height: 1.55; }
+
+    .faq { border-top: 1px solid var(--line); }
+    details { border-bottom: 1px solid var(--line); }
+    summary { cursor: pointer; list-style: none; padding: 24px 0; display: flex; justify-content: space-between; gap: 24px; font-size: 20px; font-weight: 760; }
+    summary::-webkit-details-marker { display: none; }
+    summary::after { content: "+"; color: var(--orange); font-size: 26px; }
+    details[open] summary::after { content: "−"; }
+    details p { max-width: 760px; margin: -4px 0 26px; color: var(--muted); line-height: 1.75; }
+
+    footer { padding: 42px 0 58px; border-top: 1px solid var(--line); }
+    .footer-row { display: flex; justify-content: space-between; gap: 24px; color: var(--muted); font-size: 13px; }
+    .footer-row a { color: var(--ink); font-weight: 740; }
+
+    @media (max-width: 900px) {
+      .hero { grid-template-columns: 1fr; padding-top: 78px; }
+      .bridge-visual { min-height: 490px; }
+      .chat-window { margin: 0 auto; }
+      .proof-row { grid-template-columns: 1fr; }
+      .proof-item, .proof-item:first-child { padding: 20px 0; border-right: 0; border-bottom: 1px solid var(--line); }
+      .proof-item:last-child { border-bottom: 0; }
+      .section-heading, .permission-layout, .security { grid-template-columns: 1fr; }
+      .runway-step { grid-template-columns: 70px 1fr; }
+      .runway-step p { grid-column: 2; }
+      .agent-task { grid-template-columns: 1fr; }
+      .demo-controls { grid-template-columns: 1fr; }
+      .demo-step-list { overflow-x: auto; grid-template-columns: repeat(5, 180px); padding-bottom: 4px; scrollbar-width: thin; }
+      .demo-player { justify-content: flex-end; }
+      .demo-canvas { min-height: 610px; }
+      .feishu-window { height: 530px; }
+      .demo-caption { display: none; }
+    }
+    @media (max-width: 600px) {
+      .shell { width: min(100% - 28px, 1200px); }
+      nav { min-height: 68px; }
+      .nav-link { display: none; }
+      .github-link span { display: none; }
+      h1 { font-size: clamp(52px, 17vw, 72px); }
+      .hero { min-height: auto; padding-bottom: 70px; }
+      .hero-copy { font-size: 17px; }
+      .button { width: 100%; }
+      .bridge-visual { min-height: 430px; margin: 0 -4px; }
+      .chat-window { transform: none; }
+      .bridge-visual::before { width: 240px; height: 240px; right: -20px; }
+      .local-tag { left: 4px; bottom: 10px; }
+      .section { padding: 76px 0; }
+      .section-heading { gap: 22px; margin-bottom: 40px; }
+      .runway-step { grid-template-columns: 44px 1fr; gap: 16px; }
+      .agent-task { margin-left: -6px; margin-right: -6px; }
+      .task-panel pre { font-size: 12px; }
+      .official-flow { transform: none; }
+      .security { gap: 36px; border-radius: 24px 8px 24px 8px; }
+      .footer-row { display: grid; }
+      .product-demo { margin-right: -8px; margin-left: -8px; border-radius: 19px; }
+      .demo-controls { padding: 10px; }
+      .demo-step-list { grid-template-columns: repeat(5, 156px); }
+      .demo-step { padding: 10px 11px 13px; }
+      .demo-canvas { min-height: 560px; padding: 12px 8px; }
+      .feishu-window { height: 510px; border-radius: 14px; }
+      .feishu-topbar { grid-template-columns: 1fr auto; }
+      .feishu-topbar strong { display: none; }
+      .feishu-scene { grid-template-columns: 56px minmax(0, 1fr); }
+      .feishu-sidebar { padding: 12px 7px; }
+      .sidebar-user { padding: 0 7px 12px; }
+      .sidebar-user > span:last-child, .sidebar-label, .chat-row > span:last-child { display: none; }
+      .chat-row { grid-template-columns: 30px; padding: 7px; }
+      .topic-thread { grid-template-columns: 22px; justify-content: center; margin-left: 0; padding: 7px; }
+      .topic-thread span { display: none; }
+      .conversation-head { padding: 0 14px; }
+      .head-action { display: none; }
+      .message-list { padding: 17px 14px; }
+      .message-bubble { max-width: 88%; }
+      .project-picker { padding: 12px; }
+      .project-choice { grid-template-columns: 28px minmax(0, 1fr) auto; gap: 8px; padding: 7px; }
+      .project-icon { width: 28px; height: 28px; }
+      .composer, .composer-static { margin-right: 12px; margin-left: 12px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition: none !important; }
+      *, *::before, *::after { animation: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <nav aria-label="主导航">
+      <a class="brand" href="#top"><span class="brand-mark">FC</span> Feishu Codex Bridge</a>
+      <div class="nav-links">
+        <a class="nav-link" href="#use">产品演示</a>
+        <a class="nav-link" href="#capabilities">核心能力</a>
+        <a class="nav-link" href="#install">自动安装</a>
+        <a class="github-link" href="https://github.com/lengjingxu/feishu-codex-bridge" target="_blank" rel="noreferrer" aria-label="在 GitHub 查看源代码">
+          <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2.23c-3.23.7-3.91-1.37-3.91-1.37-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.71.08-.71 1.17.08 1.78 1.2 1.78 1.2 1.04 1.78 2.72 1.27 3.38.97.1-.75.41-1.27.74-1.56-2.58-.29-5.29-1.29-5.29-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.47.11-3.05 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.76 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.58.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.72 5.39-5.31 5.68.42.36.79 1.07.79 2.16v3.2c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .7Z"/></svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </nav>
+
+    <main id="top">
+      <section class="hero">
+        <div>
+          <p class="kicker">开源，本地优先，无需公网 Webhook</p>
+          <h1>离开电脑，<strong>继续 Codex。</strong></h1>
+          <p class="hero-copy">把本机 Codex 接入飞书。一个项目一个群，一个会话一个话题。用手机查看实时进度、处理审批、补充输入，并继续同一个上下文。</p>
+          <div class="hero-actions">
+            <button class="button js-copy" type="button" data-copy-target="agentPrompt">复制给 Agent 安装 <span aria-hidden="true">↗</span></button>
+            <a class="button secondary" href="#use">看完整使用流程</a>
+          </div>
+          <div class="micro-proof" aria-label="产品特性">
+            <span>代码和会话留在本机</span>
+            <span>App Secret 本机加密</span>
+            <span>MIT 开源</span>
+          </div>
+        </div>
+
+        <div class="bridge-visual" aria-label="飞书话题中的 Codex 执行示意">
+          <div class="chat-window">
+            <div class="chat-head"><span>Codex · opencraft</span><span>长连接在线</span></div>
+            <div class="topic-path"><span>项目群</span><span>›</span><b>话题：发布介绍页</b></div>
+            <div class="messages">
+              <div class="bubble">把最新改动测试通过后发布，并把结果发回这个话题。</div>
+              <div class="agent-reply">
+                <strong>Codex 正在执行</strong>
+                <div class="progress-line" aria-hidden="true"></div>
+                <div class="agent-meta"><span>测试 88 / 88</span><span>正在等待 CI</span></div>
+              </div>
+              <div class="approval"><span>需要批准：创建并合并 PR</span><button type="button" tabindex="-1">批准</button></div>
+            </div>
+          </div>
+          <div class="local-tag">⌂ LOCAL CODEX</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="shell">
+    <section class="section" id="use">
+      <div class="section-heading">
+        <h2>五步，从项目到会话</h2>
+        <p>这不是概念图。下面按真实飞书操作还原一次完整使用过程：主 Agent 负责找到项目和创建群；项目群中的任务会自动变成新的话题对话，Codex 只在话题里创建 Session 并回复。</p>
+      </div>
+
+      <div class="product-demo" data-product-demo data-playing="false">
+        <div class="demo-controls">
+          <div class="demo-step-list" role="tablist" aria-label="飞书使用流程">
+            <button class="demo-step is-active" id="demoStep1" type="button" role="tab" aria-selected="true" aria-controls="demoScene" data-demo-step="0">
+              <span class="demo-step-number">01</span>
+              <span class="demo-step-title">告诉主 Agent“项目”</span>
+            </button>
+            <button class="demo-step" id="demoStep2" type="button" role="tab" aria-selected="false" aria-controls="demoScene" data-demo-step="1">
+              <span class="demo-step-number">02</span>
+              <span class="demo-step-title">得到项目清单</span>
+            </button>
+            <button class="demo-step" id="demoStep3" type="button" role="tab" aria-selected="false" aria-controls="demoScene" data-demo-step="2">
+              <span class="demo-step-number">03</span>
+              <span class="demo-step-title">创建项目群</span>
+            </button>
+            <button class="demo-step" id="demoStep4" type="button" role="tab" aria-selected="false" aria-controls="demoScene" data-demo-step="3">
+              <span class="demo-step-number">04</span>
+              <span class="demo-step-title">在群里输入话题</span>
+            </button>
+            <button class="demo-step" id="demoStep5" type="button" role="tab" aria-selected="false" aria-controls="demoScene" data-demo-step="4">
+              <span class="demo-step-number">05</span>
+              <span class="demo-step-title">自动新增话题对话</span>
+            </button>
+          </div>
+
+          <div class="demo-player" aria-label="演示播放控制">
+            <button class="demo-icon-button" type="button" data-demo-prev aria-label="上一步">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m15.4 5.4-1.4-1.4-8 8 8 8 1.4-1.4L8.8 12z"/></svg>
+            </button>
+            <span class="demo-counter" data-demo-counter>1 / 5</span>
+            <button class="demo-icon-button" type="button" data-demo-next aria-label="下一步">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m8.6 18.6 1.4 1.4 8-8-8-8-1.4 1.4 6.6 6.6z"/></svg>
+            </button>
+            <button class="demo-icon-button" type="button" data-demo-toggle aria-label="暂停自动播放" title="暂停自动播放">
+              <span aria-hidden="true" data-demo-toggle-icon>Ⅱ</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="demo-canvas">
+          <div class="feishu-window" aria-label="模拟飞书对话窗口">
+            <div class="feishu-topbar">
+              <span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <strong>飞书 · Feishu Codex Bridge</strong>
+              <span class="demo-online">本机 Bridge 在线</span>
+            </div>
+            <div class="feishu-scene" id="demoScene" role="tabpanel" aria-labelledby="demoStep1"></div>
+          </div>
+          <div class="demo-caption" aria-hidden="true">
+            <span><strong data-demo-caption-title>入口只有一个：</strong> <span data-demo-caption-copy>私聊主 Agent，不需要记命令。</span></span>
+            <span>项目群 = 工作区&nbsp;&nbsp;·&nbsp;&nbsp;话题 = Codex Session</span>
+          </div>
+          <p class="sr-only" aria-live="polite" data-demo-live>步骤 1：私聊主 Agent，发送“项目”。</p>
+        </div>
+      </div>
+
+      <template data-demo-template="0">
+        <aside class="feishu-sidebar">
+          <div class="sidebar-user"><span class="user-avatar">L</span><span>冷帅的飞书</span></div>
+          <div class="sidebar-label">置顶</div>
+          <div class="chat-row active"><span class="chat-avatar">A</span><span>主 Agent</span></div>
+          <div class="sidebar-label">最近会话</div>
+          <div class="chat-row"><span class="chat-avatar project">搭</span><span>Codex · 搭配小程序</span></div>
+        </aside>
+        <div class="feishu-main">
+          <header class="conversation-head">
+            <div class="conversation-title"><strong>主 Agent</strong><span>项目入口与会话管理</span></div>
+            <span class="head-action">机器人</span>
+          </header>
+          <div class="conversation">
+            <div class="message-list">
+              <div class="message-row user">
+                <div class="message-bubble">项目</div>
+                <span class="message-avatar">我</span>
+              </div>
+              <div class="message-row">
+                <span class="message-avatar agent">A</span>
+                <div class="message-bubble"><div class="message-name">主 Agent</div>正在读取这台电脑上最近使用的 Codex 项目…</div>
+              </div>
+            </div>
+            <div class="composer-static">发送消息给主 Agent</div>
+          </div>
+        </div>
+      </template>
+
+      <template data-demo-template="1">
+        <aside class="feishu-sidebar">
+          <div class="sidebar-user"><span class="user-avatar">L</span><span>冷帅的飞书</span></div>
+          <div class="sidebar-label">置顶</div>
+          <div class="chat-row active"><span class="chat-avatar">A</span><span>主 Agent</span></div>
+          <div class="sidebar-label">最近会话</div>
+          <div class="chat-row"><span class="chat-avatar project">搭</span><span>Codex · 搭配小程序</span></div>
+        </aside>
+        <div class="feishu-main">
+          <header class="conversation-head">
+            <div class="conversation-title"><strong>主 Agent</strong><span>项目入口与会话管理</span></div>
+            <span class="head-action">机器人</span>
+          </header>
+          <div class="conversation">
+            <div class="message-list">
+              <div class="message-row user">
+                <div class="message-bubble">项目</div>
+                <span class="message-avatar">我</span>
+              </div>
+              <div class="message-row">
+                <span class="message-avatar agent">A</span>
+                <div class="project-picker">
+                  <h3>选择一个本机项目</h3>
+                  <p>最近使用的 3 个工作区，点击即可进入。</p>
+                  <div class="project-choices">
+                    <div class="project-choice selected">
+                      <span class="project-icon">OC</span>
+                      <span><b>OpenCraft</b><small>~/Desktop/codepro/opencraft</small></span>
+                      <span class="choice-arrow">›</span>
+                      <svg class="demo-pointer" viewBox="0 0 28 34" aria-hidden="true"><path fill="oklch(99% 0.006 240)" stroke="oklch(27% 0.04 245)" stroke-width="1.6" d="M3 2v25.4l6.2-5.7 4.8 10.2 4.5-2.2-4.8-9.8h8.7z"/></svg>
+                    </div>
+                    <div class="project-choice">
+                      <span class="project-icon">搭</span>
+                      <span><b>搭配小程序</b><small>~/Documents/搭配小程序</small></span>
+                      <span class="choice-arrow">›</span>
+                    </div>
+                    <div class="project-choice">
+                      <span class="project-icon">TX</span>
+                      <span><b>taoxiao-callback</b><small>~/Desktop/codepro/淘校/对接</small></span>
+                      <span class="choice-arrow">›</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="composer-static">也可以发送项目名称搜索</div>
+          </div>
+        </div>
+      </template>
+
+      <template data-demo-template="2">
+        <aside class="feishu-sidebar">
+          <div class="sidebar-user"><span class="user-avatar">L</span><span>冷帅的飞书</span></div>
+          <div class="sidebar-label">置顶</div>
+          <div class="chat-row"><span class="chat-avatar">A</span><span>主 Agent</span></div>
+          <div class="sidebar-label">项目群</div>
+          <div class="chat-row active new"><span class="chat-avatar project">OC</span><span>Codex · OpenCraft</span></div>
+          <div class="chat-row"><span class="chat-avatar project">搭</span><span>Codex · 搭配小程序</span></div>
+        </aside>
+        <div class="feishu-main">
+          <header class="conversation-head">
+            <div class="conversation-title"><strong>主 Agent</strong><span>项目入口与会话管理</span></div>
+            <span class="head-action">机器人</span>
+          </header>
+          <div class="conversation">
+            <div class="message-list">
+              <div class="message-row user">
+                <div class="message-bubble">OpenCraft</div>
+                <span class="message-avatar">我</span>
+              </div>
+              <div class="message-row">
+                <span class="message-avatar agent">A</span>
+                <div class="creation-card">
+                  <div class="success-mark">✓</div>
+                  <h3>项目群已创建</h3>
+                  <p>“Codex · OpenCraft”已经绑定本机工作区。以后这个项目的任务都从群里的话题开始。</p>
+                  <span class="open-group">进入项目群 <span aria-hidden="true">→</span></span>
+                </div>
+              </div>
+            </div>
+            <div class="composer-static">项目目录与群的绑定会保存在本机</div>
+          </div>
+        </div>
+      </template>
+
+      <template data-demo-template="3">
+        <aside class="feishu-sidebar">
+          <div class="sidebar-user"><span class="user-avatar">L</span><span>冷帅的飞书</span></div>
+          <div class="sidebar-label">置顶</div>
+          <div class="chat-row"><span class="chat-avatar">A</span><span>主 Agent</span></div>
+          <div class="sidebar-label">项目群</div>
+          <div class="chat-row active"><span class="chat-avatar project">OC</span><span>Codex · OpenCraft</span></div>
+          <div class="chat-row"><span class="chat-avatar project">搭</span><span>Codex · 搭配小程序</span></div>
+        </aside>
+        <div class="feishu-main">
+          <header class="conversation-head">
+            <div class="conversation-title"><strong>Codex · OpenCraft</strong><span>话题模式 · 本机工作区已绑定</span></div>
+            <span class="head-action">新建话题</span>
+          </header>
+          <div class="conversation">
+            <div class="message-list">
+              <div class="topic-empty">
+                <div>
+                  <div class="topic-empty-mark">#</div>
+                  <h3>一个话题，一条独立工作线</h3>
+                  <p>直接写任务，不需要 @机器人。发送后 Bridge 会自动新增话题对话并创建 Codex Session；Codex 不在项目群主对话中回复。</p>
+                </div>
+              </div>
+            </div>
+            <div class="composer">
+              <div class="composer-label"><span>创建新话题</span><span>OpenCraft</span></div>
+              <div class="typed-line">更新产品介绍页，用动画演示完整使用流程</div>
+              <div class="composer-actions"><span>Enter 发送 · Shift + Enter 换行</span><span class="send-topic">↑</span></div>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <template data-demo-template="4">
+        <aside class="feishu-sidebar">
+          <div class="sidebar-user"><span class="user-avatar">L</span><span>冷帅的飞书</span></div>
+          <div class="sidebar-label">置顶</div>
+          <div class="chat-row"><span class="chat-avatar">A</span><span>主 Agent</span></div>
+          <div class="sidebar-label">项目群</div>
+          <div class="chat-row"><span class="chat-avatar project">OC</span><span>Codex · OpenCraft</span></div>
+          <div class="topic-thread"><span>更新产品介绍页</span></div>
+          <div class="chat-row"><span class="chat-avatar project">搭</span><span>Codex · 搭配小程序</span></div>
+        </aside>
+        <div class="feishu-main">
+          <header class="conversation-head">
+            <div class="conversation-title"><strong>更新产品介绍页</strong><span>自动新增的话题对话 · 独立 Codex Session</span></div>
+            <span class="head-action">会话进行中</span>
+          </header>
+          <div class="conversation">
+            <div class="message-list">
+              <div class="topic-created-notice"><strong>自动创建</strong><span>项目群中的任务已进入新话题对话</span></div>
+              <div class="message-row user">
+                <div class="message-bubble">更新产品介绍页，用动画演示完整使用流程</div>
+                <span class="message-avatar">我</span>
+              </div>
+              <div class="message-row">
+                <span class="message-avatar agent">C</span>
+                <div class="session-card">
+                  <div class="session-head">
+                    <div class="session-head-row"><h3>Codex 正在实现</h3><span class="session-badge">Session 已绑定</span></div>
+                    <p>Codex 只在当前话题对话中回复；后续消息继续同一个上下文。</p>
+                  </div>
+                  <div class="session-body">
+                    <div class="session-event"><span>分析介绍页结构</span><span>完成</span></div>
+                    <div class="session-progress" aria-hidden="true"></div>
+                    <div class="session-event" style="margin-top: 10px;"><span>实现飞书对话动画</span><span>进行中</span></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="composer-static">继续补充要求，处理审批，或追问进度</div>
+          </div>
+        </div>
+      </template>
+    </section>
+
+    <section class="section" id="capabilities">
+      <div class="section-heading">
+        <h2>它把 Codex 变成什么</h2>
+        <p>不是把消息简单转发给一个机器人，而是把本机真实的 Codex 会话映射成飞书里可管理、可恢复、可协作的远程工作台。</p>
+      </div>
+      <div class="runway">
+        <article class="runway-step"><h3>按项目组织工作</h3><p>Bridge 从 Codex 历史会话和允许的目录中发现本地项目。选择项目后自动创建私有话题群，一个群只对应一个本地工作区。</p></article>
+        <article class="runway-step"><h3>按话题隔离会话</h3><p>在项目群中新建一个飞书原生话题，就会创建一个独立 Codex Session；也可以把历史 Session 恢复成话题继续，不需要接触任何 ID。</p></article>
+        <article class="runway-step"><h3>远程掌握执行过程</h3><p>Codex 的回复、工具进度、关键里程碑和最终结果持续回到同一话题。状态卡支持手动刷新与自动同步，只更新卡片，不会刷屏或重新执行任务。</p></article>
+        <article class="runway-step"><h3>直接处理任务阻塞</h3><p>当 Codex 等待批准或需要补充信息时，在飞书卡片里完成确认；也可以停止任务、追加要求并继续同一个上下文。</p></article>
+      </div>
+    </section>
+
+  </div>
+
+  <section class="proof-band" aria-label="技术边界">
+    <div class="shell proof-row">
+      <div class="proof-item"><strong>项目群 = 本地工作区</strong><span>一个目录一个私有群，项目边界清楚。</span></div>
+      <div class="proof-item"><strong>一个话题 = 一个 Codex 会话</strong><span>并行任务互不串线，重启后仍能恢复。</span></div>
+      <div class="proof-item"><strong>飞书 = 远程控制台</strong><span>看进度、做审批、补输入、继续追问。</span></div>
+    </div>
+  </section>
+
+  <div class="shell">
+    <section class="section" id="install">
+      <div class="section-heading">
+        <h2>把安装交给 Agent</h2>
+        <p>仓库提供面向本机 Agent 的安装说明。Agent 负责拉取、构建、运行 setup 和启动后台服务；扫码、授权与管理员确认仍由你本人完成。</p>
+      </div>
+
+      <div class="agent-task">
+        <div class="task-intro">
+          <h3>复制这段，交给 Agent</h3>
+          <p>适用于 Codex、Claude Code、Cursor 等能操作本机终端的 Agent。安装完成后，日常工作都从飞书的项目群和话题开始。</p>
+        </div>
+        <div class="task-panel">
+          <pre id="agentPrompt">请安装并启动 Feishu Codex Bridge：
+https://github.com/lengjingxu/feishu-codex-bridge
+
+严格按照仓库根目录 AGENT_INSTALL.md 执行：
+1. 校验来源，只从上述公开 GitHub 仓库获取源码；
+2. 安装依赖并构建项目；
+3. 运行 setup，展示飞书官方二维码或确认链接给我；
+4. 扫码和管理员审批由我本人完成；
+5. 不要显示、复制或转存 App Secret；
+6. 启动后台服务并用 status 验证运行状态；
+7. 最后报告安装目录、版本、服务状态和仍需人工完成的步骤。</pre>
+          <div class="task-actions">
+            <button class="button copy-button js-copy" type="button" data-copy-target="agentPrompt">复制安装任务</button>
+            <a class="nav-link" href="https://github.com/lengjingxu/feishu-codex-bridge/blob/main/AGENT_INSTALL.md" target="_blank" rel="noreferrer">查看 Agent 安装说明</a>
+            <span class="copy-status" aria-live="polite"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="permission-layout" style="margin-top: 72px;">
+        <div class="permission-copy">
+          <h2>首次安装，只确认一次</h2>
+          <p><code>setup</code> 会打开飞书官方确认页，预填 Bridge 运行需要的机器人、消息、群聊和卡片能力。你检查并确认后，凭据直接进入本机加密密钥库。</p>
+          <ul class="permission-list">
+            <li>Agent 安装依赖、构建项目并运行 <code>setup</code></li>
+            <li>你在飞书官方页面确认应用和权限</li>
+            <li>管理员发布应用版本并设置可用范围</li>
+            <li>Agent 启动后台服务并用 <code>status</code> 验证</li>
+          </ul>
+        </div>
+        <aside class="official-flow">
+          <h3>安装完成后</h3>
+          <div class="qr-shape" aria-hidden="true"></div>
+          <ol>
+            <li>私聊机器人发送“项目”</li>
+            <li>进入自动创建的项目话题群</li>
+            <li>新建话题，开始远程使用 Codex</li>
+          </ol>
+          <a href="https://open.feishu.cn/document/mcp_open_tools/integrating-agents-with-feishu/overview" target="_blank" rel="noreferrer">查看飞书官方接入文档 ↗</a>
+        </aside>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="security">
+        <div>
+          <h2>云端只展示介绍，本机才运行 Agent</h2>
+          <p>这个公开页面由 GitHub Pages 静态托管，只提供项目说明和安装任务。它不接收 App Secret，不连接你的 Codex，不读取本机代码，也不代理飞书消息。</p>
+        </div>
+        <div class="boundary">
+          <div><strong>代码与 Codex 会话</strong><span>保留在用户设备，由本机 Codex 管理。</span></div>
+          <div><strong>飞书 App Secret</strong><span>由 CLI 直接写入本机加密密钥库。</span></div>
+          <div><strong>消息通道</strong><span>Bridge 主动建立飞书 WebSocket 长连接。</span></div>
+          <div><strong>公开页面</strong><span>只承载介绍、GitHub 链接和可复制安装任务。</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="faq-title">
+      <div class="section-heading">
+        <h2 id="faq-title">常见问题</h2>
+        <p>先确认边界，再决定是否安装。所有核心实现都可以在公开仓库中审阅。</p>
+      </div>
+      <div class="faq">
+        <details><summary>需要一台公网服务器吗？</summary><p>不需要。Bridge 在你的电脑上运行，主动连接飞书长连接服务。开发机无需公网 IP、域名或入站端口。</p></details>
+        <details><summary>页面上的按钮会直接创建飞书应用吗？</summary><p>不会。按钮只复制安装任务给你的本机 Agent。真正的创建与授权通过本机 CLI 拉起飞书官方确认页完成，避免凭据经过介绍页服务器。</p></details>
+        <details><summary>一个群里的多个任务会串线吗？</summary><p>项目群中的每个飞书原生话题都绑定一个独立 Codex Session。Bridge 会持久化话题与 Session 的映射，重启后可以继续。</p></details>
+        <details><summary>安装时会申请哪些飞书能力？</summary><p>主要用于收发话题消息、创建私有项目群、更新进度卡片、处理审批按钮，以及读取用户主动发送的文件。飞书官方确认页会展示完整差异，只有用户确认后才生效。</p></details>
+        <details><summary>谁可以控制我的本机 Agent？</summary><p>Bridge 支持用户、群聊和管理员白名单。正式使用前应限制飞书应用可用范围，并在本机配置最小必要的项目目录。</p></details>
+      </div>
+    </section>
+  </div>
+
+  <footer>
+    <div class="shell footer-row">
+      <span>Feishu Codex Bridge · MIT License · 2026</span>
+      <span>公开页面运行于 GitHub Pages · <a href="https://github.com/lengjingxu/feishu-codex-bridge" target="_blank" rel="noreferrer">审阅源代码</a></span>
+    </div>
+  </footer>
+
+  <script>
+    const productDemo = document.querySelector("[data-product-demo]");
+
+    if (productDemo) {
+      const scene = productDemo.querySelector("#demoScene");
+      const steps = Array.from(productDemo.querySelectorAll("[data-demo-step]"));
+      const stepList = productDemo.querySelector(".demo-step-list");
+      const templates = Array.from(document.querySelectorAll("[data-demo-template]"));
+      const counter = productDemo.querySelector("[data-demo-counter]");
+      const live = productDemo.querySelector("[data-demo-live]");
+      const captionTitle = productDemo.querySelector("[data-demo-caption-title]");
+      const captionCopy = productDemo.querySelector("[data-demo-caption-copy]");
+      const toggle = productDemo.querySelector("[data-demo-toggle]");
+      const toggleIcon = productDemo.querySelector("[data-demo-toggle-icon]");
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const duration = 4200;
+      const captions = [
+        ["入口只有一个：", "私聊主 Agent，不需要记命令。"],
+        ["项目来自本机：", "清单读取允许访问的 Codex 工作区。"],
+        ["点击即建群：", "群与本地目录自动完成一对一绑定。"],
+        ["任务就是话题：", "首条消息同时成为话题标题和任务要求。"],
+        ["回复只在话题里：", "Bridge 自动新增话题对话，Codex 不在项目群主对话回复。"],
+      ];
+      const announcements = [
+        "步骤 1：私聊主 Agent，发送“项目”。",
+        "步骤 2：主 Agent 返回本机项目清单，选择 OpenCraft。",
+        "步骤 3：Bridge 创建并绑定 Codex OpenCraft 项目群。",
+        "步骤 4：进入项目群，直接输入一个新话题。",
+        "步骤 5：Bridge 自动新增话题对话，Codex 创建 Session 并只在该话题中回复。",
+      ];
+      let activeStep = 0;
+      let timer = 0;
+      let resizeFrame = 0;
+      let inView = false;
+      let autoEnabled = !reduceMotion;
+
+      const isActuallyPlaying = () => autoEnabled && inView && !document.hidden;
+
+      const keepActiveTabVisible = () => {
+        if (stepList.scrollWidth <= stepList.clientWidth) return;
+        const activeTab = steps[activeStep];
+        stepList.scrollTo({
+          left: activeTab.offsetLeft - ((stepList.clientWidth - activeTab.offsetWidth) / 2),
+          behavior: reduceMotion ? "auto" : "smooth",
+        });
+      };
+
+      const updatePlayer = () => {
+        const playing = isActuallyPlaying();
+        productDemo.dataset.playing = String(playing);
+        toggle.setAttribute("aria-label", autoEnabled ? "暂停自动播放" : "继续自动播放");
+        toggle.setAttribute("title", autoEnabled ? "暂停自动播放" : "继续自动播放");
+        toggleIcon.textContent = autoEnabled ? "Ⅱ" : "▶";
+        window.clearTimeout(timer);
+        if (playing) {
+          timer = window.setTimeout(() => {
+            renderStep((activeStep + 1) % steps.length);
+          }, duration);
+        }
+      };
+
+      const renderStep = (index) => {
+        activeStep = (index + steps.length) % steps.length;
+        const template = templates.find((item) => Number(item.dataset.demoTemplate) === activeStep);
+        if (template && scene) scene.replaceChildren(template.content.cloneNode(true));
+
+        steps.forEach((step, stepIndex) => {
+          const selected = stepIndex === activeStep;
+          step.classList.toggle("is-active", selected);
+          step.setAttribute("aria-selected", String(selected));
+          step.tabIndex = selected ? 0 : -1;
+        });
+
+        scene.setAttribute("aria-labelledby", steps[activeStep].id);
+        counter.textContent = `${activeStep + 1} / ${steps.length}`;
+        live.textContent = announcements[activeStep];
+        captionTitle.textContent = captions[activeStep][0];
+        captionCopy.textContent = captions[activeStep][1];
+        keepActiveTabVisible();
+        updatePlayer();
+      };
+
+      steps.forEach((step, index) => {
+        step.addEventListener("click", () => renderStep(index));
+        step.addEventListener("keydown", (event) => {
+          if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+          event.preventDefault();
+          const direction = event.key === "ArrowRight" ? 1 : -1;
+          const target = (activeStep + direction + steps.length) % steps.length;
+          renderStep(target);
+          steps[target].focus();
+        });
+      });
+
+      productDemo.querySelector("[data-demo-prev]").addEventListener("click", () => renderStep(activeStep - 1));
+      productDemo.querySelector("[data-demo-next]").addEventListener("click", () => renderStep(activeStep + 1));
+      toggle.addEventListener("click", () => {
+        autoEnabled = !autoEnabled;
+        updatePlayer();
+      });
+      document.addEventListener("visibilitychange", updatePlayer);
+      window.addEventListener("resize", () => {
+        window.cancelAnimationFrame(resizeFrame);
+        resizeFrame = window.requestAnimationFrame(keepActiveTabVisible);
+      });
+
+      if ("IntersectionObserver" in window) {
+        const observer = new IntersectionObserver((entries) => {
+          inView = entries[0].isIntersecting;
+          updatePlayer();
+        }, { threshold: 0.38 });
+        observer.observe(productDemo);
+      } else {
+        inView = true;
+      }
+
+      renderStep(0);
+    }
+
+    const fallbackCopy = (text) => {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      const copied = document.execCommand("copy");
+      area.remove();
+      if (!copied) throw new Error("copy failed");
+    };
+
+    const copyText = async (text) => {
+      if (navigator.clipboard && window.isSecureContext) {
+        try {
+          await Promise.race([
+            navigator.clipboard.writeText(text),
+            new Promise((_, reject) => window.setTimeout(() => reject(new Error("clipboard timeout")), 1200)),
+          ]);
+          return;
+        } catch {
+          fallbackCopy(text);
+          return;
+        }
+      }
+      fallbackCopy(text);
+    };
+
+    document.querySelectorAll(".js-copy").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const target = document.getElementById(button.dataset.copyTarget);
+        const status = document.querySelector(".copy-status");
+        if (!target) return;
+        try {
+          await copyText(target.textContent.trim());
+          if (status) status.textContent = "已复制，可以粘贴给 Agent。";
+          const original = button.textContent;
+          button.textContent = "已复制 ✓";
+          window.setTimeout(() => { button.textContent = original; }, 1800);
+        } catch {
+          if (status) status.textContent = "复制失败，请手动选择上方文字。";
+        }
+      });
+    });
+  </script>
+</body>
+</html>

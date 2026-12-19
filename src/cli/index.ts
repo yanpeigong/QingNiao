@@ -23,8 +23,8 @@ const DEFAULT_COMMAND = 'run';
 const program = new Command();
 
 program
-  .name('feishu-omp-bridge')
-  .description('Continue local Codex or Oh My Pi sessions from Feishu/Lark')
+  .name(pkg.name)
+  .description('QingNiao · 青鸟 — Continue Codex sessions on your Mac and SSH hosts from Feishu.')
   .version(pkg.version, '-v, --version');
 
 // === process-level commands (work directly on bridge processes) ===
@@ -33,7 +33,7 @@ program
   .command('setup')
   .description('Create a Feishu app or grant the configured app all required permissions')
   .option('-c, --config <path>', 'path to config file')
-  .option('--new-app', 'create a new app even when a configured app exists')
+  .option('--new-app', 'create a new app on a fresh installation')
   .action(async (opts: { config?: string; newApp?: boolean }) => {
     await runSetup(opts);
   });
@@ -101,7 +101,7 @@ program
 
 const secrets = program
   .command('secrets')
-  .description('Manage the bridge\'s encrypted secret keystore (~/.feishu-omp-bridge/secrets.enc)');
+  .description('Manage the encrypted QingNiao keystore');
 
 secrets
   .command('get')

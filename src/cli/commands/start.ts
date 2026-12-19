@@ -83,7 +83,7 @@ export async function runStart(opts: StartOptions): Promise<void> {
     // Idempotent — already-encrypted configs (SecretRef) pass through.
     cfg = await maybeMigratePlaintextSecret(cfg, configPath);
   } else {
-    throw new Error('先完成私人测试版的 setup 扫码。');
+    throw new Error('请先运行 node dist/cli.js setup，使用本人飞书扫码绑定青鸟。');
   }
   const initialOwner = requireOwner(cfg);
   if (!PROJECT_ROOTS.some(cwd=>{try{return requireTestRoot(cwd)===cwd}catch{return false}}))
@@ -339,7 +339,7 @@ async function maybeMigratePlaintextSecret(
       );
       await setSecret(secretKeyForApp(cfg.accounts.app.id), s);
       await saveConfig(next, configPath);
-      console.log('🔒 已把 App Secret 加密迁移到 ~/.feishu-omp-bridge/secrets.enc');
+      console.log('🔒 已将 App Secret 迁移到青鸟的本机加密密钥库。');
       return next;
     } catch (err) {
       log.warn('config', 'migrate-encrypted-failed', {

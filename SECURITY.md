@@ -1,40 +1,17 @@
-# Security Policy
+# QingNiao security policy
 
-Feishu Codex Bridge connects a messaging account to an agent running on your
-machine. Treat its credentials, allowlists, project roots, logs, and session
-data as sensitive.
+QingNiao connects a Feishu account to Codex on a Mac and, optionally, to SSH hosts. The bridge opens an outbound connection to Feishu. Anyone controlling the registered account could issue tasks within the approved projects.
 
-## Supported versions
+## Reporting a vulnerability
 
-Security fixes are made on the latest `main` branch and the newest published
-release. Older revisions may not receive backports.
+Contact the repository owner privately. Include the affected commit, operating system, Node.js version, and the smallest steps needed to reproduce the problem. Redact credentials, identifiers, conversation text, and private paths. Keep vulnerability details out of public issues and pull requests.
 
-## Report a vulnerability
+## Deployment
 
-Please use
-[GitHub private vulnerability reporting](https://github.com/lengjingxu/feishu-codex-bridge/security/advisories/new).
-Do not open a public issue for a suspected vulnerability.
-
-Include:
-
-- the affected version or commit;
-- the operating system and Node.js version;
-- reproduction steps and expected impact;
-- a minimal proof of concept, with all credentials and identifiers redacted.
-
-You should receive an acknowledgement within five business days. We will
-coordinate disclosure after a fix is available.
-
-## Deployment guidance
-
-- Restrict the Feishu/Lark application's availability to intended users.
-- Configure `allowedUsers`, `allowedChats`, and `admins`.
-- Expose only the project roots that the bot must access.
-- Never commit `~/.feishu-omp-bridge/`, logs, session files, App Secrets, or
-  real Feishu/Lark identifiers.
-- Rotate the App Secret immediately if it may have been disclosed.
-- Keep dependencies current and run `pnpm run audit` before deployment.
-
-This project does not require a public webhook or an inbound public port.
-That reduces exposure, but it does not replace operating-system access
-controls or careful agent permission settings.
+- Limit the Feishu application's availability to the intended account. The bridge requires a single matching administrator and allowed user.
+- Keep private project groups restricted to that user and the bot. If membership changes, verify the group before continuing.
+- Authorize only the required project directories. Check the host, path, and requested operation before approving any action.
+- Verify SSH host keys and the remote Codex identity. Keep the sandbox and approval checks enabled.
+- Treat all history and replies rendered in cards as data sent to Feishu. Switching cards changes what is visible and does not retract previously delivered messages.
+- Keep `.tools/`, `~/Library/Application Support/FeishuCodexPrivateTest/`, logs, SSH credentials, and session files private. Never attach their contents to an issue or commit them.
+- Rotate an exposed App Secret immediately and review recent task activity.

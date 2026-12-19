@@ -1,34 +1,16 @@
-# Contributing
+# Contributing to QingNiao
 
-Contributions are welcome.
-
-## Development setup
-
-Requirements:
-
-- Node.js 20.12 or newer;
-- pnpm 10.
+Use Node.js 24, pnpm 10 and Python 3 for development. The test suite builds temporary project lists and simulated hosts. It does not need your Feishu account or a live Codex session.
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 pnpm check
 pnpm run audit
+git diff --check
 ```
 
-Use a focused branch and keep each pull request small enough to review.
-Describe the user impact and include tests for behavior changes.
+Keep each change focused. Describe what a person using Feishu will notice and include tests for any changed behavior. If you change routing, cover stale callbacks, read-only sessions and attempts from another account.
 
-## Privacy checklist
+Use fictional user IDs, hosts, project names and messages in examples. Keep local paths, credentials, session records and the entire `.tools/` directory out of commits. Review the staged diff before pushing.
 
-Before committing:
-
-- replace App IDs, user IDs, chat IDs, message IDs, and topic IDs with
-  placeholders such as `cli_xxx`, `ou_xxx`, and `oc_xxx`;
-- remove local absolute paths, logs, screenshots with personal data, and
-  Codex session content;
-- never add App Secrets, API keys, `.env` files, certificates, or files from
-  `~/.feishu-omp-bridge/`;
-- run `git diff --check`, `pnpm check`, and `pnpm run audit`.
-
-Report security problems through the private process in
-[SECURITY.md](SECURITY.md), not through a public issue.
+Follow the [security policy](SECURITY.md) to report vulnerabilities privately.

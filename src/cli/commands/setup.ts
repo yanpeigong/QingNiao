@@ -31,5 +31,5 @@ export async function runSetup(opts: SetupOptions = {}): Promise<void> {
   fresh.preferences = personalPreferences(admins[0]);
   await persistRegisteredConfig(fresh, configPath);
   console.log(`配置与凭据已安全保存到 ${configPath}`);
-  console.log('下一步运行：feishu-codex-bridge start\n');
+  console.log('运行 node dist/cli.js run --skip-check-lark-cli 即可启动青鸟。\n');
 }

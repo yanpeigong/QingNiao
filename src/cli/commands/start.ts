@@ -1,3 +1,5 @@
+import { createWebAccess } from '../../mobile/access';
+import { parseWebOptions } from '../web-options';
 import { startProjectAccess } from '../../project/access';
 import { requireOwner, PROJECT_ROOTS } from '../../private-test';
 import dns from 'node:dns';
@@ -66,11 +68,19 @@ process.on('uncaughtException', (err) => {
 const MEDIA_GC_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 export interface StartOptions {
+  web?: string;
+  webPort?: string;
   config?: string;
   skipCheckLarkCli?: boolean;
 }
 
 export async function runStart(opts: StartOptions): Promise<void> {
+  const webOptions = parseWebOptions(opts);
+  let bridge: BridgeChannel;
+  const web = webOptions && createWebAccess(webOptions, async (...args) => {
+    if (!bridge?.mobile) throw new Error('网页尚未就绪');
+    return bridge.mobile.handle(...args);
+  });
   const configPath = opts.config ?? paths.configFile;
   const existing = await loadConfig(configPath);
 
@@ -106,7 +116,9 @@ export async function runStart(opts: StartOptions): Promise<void> {
   await sessions.load();
   const workspaces = new WorkspaceStore();
   await workspaces.load();
-  const access = startProjectAccess(initialOwner, cfg.accounts.app.id, PROJECT_ROOTS);
+  const access = startProjectAccess(initialOwner, cfg.accounts.app.id, PROJECT_ROOTS, {
+    autoAuthorize: cfg.preferences?.autoAuthorizeCodexProjects === true,
+  });
   const projectCatalog = new LocalProjectCatalog(
     cfg,
     'local',
@@ -117,6 +129,12 @@ export async function runStart(opts: StartOptions): Promise<void> {
   const syncBindings = async () => {
     const projects = await projectCatalog.list();
     if (!access.fresh) return;
+    if (access.autoAuthorize) {
+      const trusted = new Set(projects.filter(p => access.manuallyGranted(p.cwd)).map(p => p.projectKey));
+      projectBindings.syncDesktopProjects(projects, trusted);
+      for (const scope of workspaces.syncDesktopSelections(access)) sessions.clear(scope);
+      return;
+    }
     const changed = projects.filter(p => {
       if (p.pending) return false;
       const old = projectBindings.projectFor(p.projectKey);
@@ -158,7 +176,6 @@ export async function runStart(opts: StartOptions): Promise<void> {
   // `bridge` is mutable so /account can swap it on restart. `controls` carries
   // restart() and a snapshot of the current cfg so command handlers can read
   // and replace credentials without plumbing through the whole runStart scope.
-  let bridge: BridgeChannel;
   let restarting = false;
 
   let stopping = false;
@@ -167,6 +184,7 @@ export async function runStart(opts: StartOptions): Promise<void> {
     stopping = true;
     console.log(`\n收到 ${sig}，正在关闭...`);
     try {
+      await web?.close();
       await bridge.disconnect();
       await agent.close?.();
     } catch (err) {
@@ -201,7 +219,7 @@ export async function runStart(opts: StartOptions): Promise<void> {
         // keepalive in the process and the bot would never recover until
         // someone manually restarts it.
         const next_bridge = await startChannel({
-          cfg: next,
+          cfg: next, web,
           agent,
           sessions,
           workspaces,
@@ -235,7 +253,18 @@ export async function runStart(opts: StartOptions): Promise<void> {
     },
   };
 
-  bridge = await startChannel({ cfg, agent, sessions, workspaces, controls, projectCatalog, projectBindings, taskStore });
+  bridge = await startChannel({ cfg, agent, sessions, workspaces, controls, projectCatalog, projectBindings, taskStore, web });
+  if (web) {
+    try { await web.listen(); }
+    catch (err) {
+      await bridge.disconnect();
+      await agent.close?.();
+      throw err;
+    }
+    console.log(webOptions?.origin === 'quick'
+      ? '向青鸟私聊发送「网页」可开启 2 小时临时访问。'
+      : '已启用网页版。向飞书机器人私聊发送「网页」进行配对。');
+  }
   // Keep labels current for existing group bindings and invalidate removed
   // projects even when no picker is on screen. Never delete old topic links.
   setInterval(() => { void syncBindings().catch(() => log.warn('project','sync-failed')); }, 15_000).unref();

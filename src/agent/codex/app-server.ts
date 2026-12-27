@@ -7,6 +7,13 @@ import { requireTestRoot, serverOptionsFor, PROJECT_ROOTS } from '../../private-
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { log } from '../../core/logger';
+import type { AgentModel } from '../types';
+import { turnModel, visibleModel } from './models';
+import { desktopMessages, type DesktopHandoff } from './desktop-queue';
+
+export class ActiveWriterError extends RemoteAccessError {
+  constructor(readonly threadId: string) { super(desktopMessages.conflict); }
+}
 
 export interface JsonRpcNotification {
   method: string;
@@ -29,6 +36,7 @@ type ServerRequestHandler = (message: JsonRpcServerRequest) => void;
 type Params = Record<string, unknown>;
 type LocalThread = {
   id: string;
+  name?: string | null;
   cwd: string;
   projectId?: string | null;
   forkedFromId?: string | null;
@@ -183,6 +191,39 @@ export class CodexAppServerClient {
     return this.privateRequest(method, (params ?? {}) as Params) as Promise<T>;
   }
 
+  // A model picker is read-only. Scope it to the selected host without a
+  // thread, a sandbox probe, or a shared cross-project catalog.
+  async listModels(cwd: string): Promise<AgentModel[]> {
+    const root = this.privateTest ? this.root(cwd) : undefined;
+    const token = root && !this.remote ? liveAccess()?.token(root) : undefined;
+    if (root) this.recheck(root, token);
+    await this.ensureStarted();
+    const models = new Map<string, AgentModel>();
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      await this.checkAccount();
+      if (root) this.recheck(root, token);
+      const page: { data: unknown[]; nextCursor?: string | null } = await this.rpc('model/list', {
+        limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}),
+      });
+      await this.checkAccount();
+      if (root) this.recheck(root, token);
+      if (!Array.isArray(page?.data)) throw new Error('无法读取模型列表。');
+      for (const item of page.data) {
+        const entry = visibleModel(item);
+        if (entry && !models.has(entry.model)) models.set(entry.model, entry);
+      }
+      cursor = page.nextCursor ?? undefined;
+      if (cursor !== undefined) {
+        if (typeof cursor !== 'string' || !cursor || seen.has(cursor) || !page.data.length)
+          throw new Error('模型列表分页无效。');
+        seen.add(cursor);
+      }
+    } while (cursor);
+    return [...models.values()];
+  }
+
   // Archive access has dedicated read-only entry points. The ordinary request
   // path cannot select an archive by passing extra parameters to a write RPC.
   async listArchived(cwd: string, cursor?: string): Promise<ListResult> {
@@ -314,6 +355,28 @@ export class CodexAppServerClient {
     return thread;
   }
 
+  // Queue input goes to an existing writer, never into the ordinary private
+  // request allowlist. This path grants no turn/start or interrupt capability.
+  async continueOnDesktop(conflict: ActiveWriterError, cwd: string, handoff: DesktopHandoff) {
+    const {threadId} = conflict;
+    if (this.remote || !this.privateTest || !threadId) throw conflict;
+    const root = this.root(cwd);
+    const token = liveAccess()?.token(root);
+    const connection = this.child;
+    const existing = async () => {
+      this.recheck(root, token);
+      const thread = await this.existing(threadId, root);
+      if (!directHistory(thread) || thread.status?.type === 'active') throw conflict;
+      this.recheck(root, token);
+      return thread.name ?? undefined;
+    };
+    return handoff.run(threadId, root, existing, (method, params) => {
+      if (this.child !== connection || params.threadId !== threadId) throw conflict;
+      if (method !== 'thread/queue/delete') this.recheck(root, token);
+      return this.rpc(method, params);
+    });
+  }
+
   private async openLocal(method: string, params: Params, cwd: string): Promise<ThreadResult> {
     this.root(cwd);
     const token = !this.remote ? liveAccess()?.token(cwd) : undefined;
@@ -433,8 +496,11 @@ export class CodexAppServerClient {
       if (p.cwd !== undefined && p.cwd !== cwd) throw new Error('不能跨项目执行任务。');
       const args = {threadId, input: p.input, additionalContext: p.additionalContext};
       if (method === 'turn/steer') return this.rpc(method, {...args, expectedTurnId: p.expectedTurnId});
+      const selection = turnModel(p.model, p.effort);
       this.fresh.delete(threadId);
-      return this.rpc(method, {...args, clientUserMessageId: p.clientUserMessageId, model: p.model, ...privatePolicy(cwd, this.remote)});
+      return this.rpc(method, {
+        ...args, clientUserMessageId: p.clientUserMessageId, ...selection, ...privatePolicy(cwd, this.remote),
+      });
     }
     if (method === 'thread/resume' && this.fresh.has(threadId)) {
       // A new, empty thread may not be in the indexed history until its first turn.
@@ -617,6 +683,11 @@ export class CodexAppServerClient {
       clearTimeout(entry.timer);
       const error = message.error as { message?: string } | undefined;
       if (error && this.privateTest && /already has an active writer|another writer|thread is locked/i.test(error.message??'')) {
+        const writer = /^(?:thread-store conflict: )?thread ([\w-]+) already has an active writer\.?$/i.exec(error.message ?? '');
+        if (!this.remote && writer?.[1]) {
+          entry.reject(new ActiveWriterError(writer[1]));
+          return;
+        }
         entry.reject(new RemoteAccessError('这个会话仍被其他 Codex 进程占用。请先在原客户端关闭该会话，或在飞书选择其他会话。未发送本次任务。'));
         return;
       }

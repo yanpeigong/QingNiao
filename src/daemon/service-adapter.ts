@@ -8,6 +8,12 @@ export interface ServiceResult {
   stderr: string;
 }
 
+export interface ServiceWebOptions {
+  origin: string;
+  port: number;
+  quickProxy?: string;
+}
+
 /** Some platforms' restart is sync (spawnSync), others (schtasks) are
  * naturally async. Adapter methods can return either; callers await. */
 export type ServiceResultLike = ServiceResult | Promise<ServiceResult>;
@@ -31,7 +37,7 @@ export interface ServiceAdapter {
   servicePath(): string;
 
   /** Write or overwrite the service definition. */
-  install(): Promise<void>;
+  install(web?: ServiceWebOptions): Promise<void>;
 
   /** Start the service (enables autostart where applicable). */
   start(): ServiceResultLike;

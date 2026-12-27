@@ -419,6 +419,9 @@ describe('owner-only project and history controls', () => {
   }
 
   function option(card:any, name:string, id:string):string {
+    const button=card.body.elements.find((e:any)=>e.tag==='button' &&
+      e.behaviors[0].value.cmd==='panel.'+name && e.behaviors[0].value.arg.endsWith(':'+id));
+    if(button) return button.behaviors[0].value.arg;
     const select=card.body.elements.find((e:any)=>e.name==='panel_'+name);
     return select.options.find((o:any)=>o.value.endsWith(':'+id)).value;
   }
@@ -459,12 +462,49 @@ describe('owner-only project and history controls', () => {
     expect(JSON.stringify(card)).toContain('换会话');
     await click('panel','sessions '+panelButton(card,'sessions'));
     const fresh=updateCard.mock.calls.at(-1)![1];
-    expect(JSON.stringify(fresh)).toContain('Title 0');
+    expect(JSON.stringify(fresh)).toContain('当前 · Title 6');
+    expect(JSON.stringify(fresh)).not.toContain('Title 0');
+    expect(ctx.sessions.getRaw(ctx.scope)).toBeUndefined();
+    expect(ctx.workspaces.isBrowsing(ctx.scope)).toBe(true);
     await click('panel','create '+panelButton(fresh,'create'));
     expect(ctx.workspaces.isBrowsing(ctx.scope)).toBe(false);
     expect(ctx.sessions.getRaw(ctx.scope)).toBeUndefined();
     expect(JSON.stringify(updateCard.mock.calls.at(-1))).toContain('第一条消息');
     expect(create).not.toHaveBeenCalled();
+    expect(ctx.agent.run).not.toHaveBeenCalled();
+  });
+
+  it('validates original thread indices against the visible search page, including after refresh', async () => {
+    const {ctx, text, click, send, updateCard} = await setup();
+    ctx.msg.messageId = 'sent';
+    const items = Array.from({length: 13}, (_, i) => ({
+      ...history[0]!, threadId: 'id-' + i, name: 'Title ' + i, preview: i % 2 ? 'Needle' : '', updatedAt: 20 - i,
+    }));
+    ctx.agent.listSessions = vi.fn(async () => items);
+    ctx.agent.readHistory = vi.fn(async (cwd, id) => ({
+      threadId:id, cwd, status:'idle' as const, updatedAt:2,
+      turns:[{id:'turn',messages:[{role:'assistant' as const,text:'selected ' + id}]}],
+    }));
+    const panel = () => updateCard.mock.calls.at(-1)![1];
+    await text('项目');
+    await click('panel', 'project ' + option(send.mock.calls.at(-1)![1].card, 'project', routeToken(alpha.cwd)));
+    ctx.formValue = {session_query: 'needle'};
+    await click('panel', 'search ' + panelButton(panel(), 'chat').split(':')[0]);
+    expect(JSON.stringify(panel())).toContain('找到 6 个会话');
+    const revision = panelButton(panel(), 'chat').split(':')[0];
+    const edits = updateCard.mock.calls.length;
+    for (const hidden of ['chat ' + revision + ':0', 'chat ' + revision + ':11', 'page ' + revision + ':2'])
+      await click('panel', hidden);
+    expect(updateCard).toHaveBeenCalledTimes(edits);
+    expect(ctx.sessions.getRaw(ctx.scope)).toBeUndefined();
+    expect(ctx.agent.readHistory).not.toHaveBeenCalled();
+    await click('panel', 'page ' + panelButton(panel(), 'page'));
+    await click('panel', 'retry ' + panelButton(panel(), 'retry'));
+    expect(JSON.stringify(panel())).toContain('找到 6 个会话 · 第 2/2 页');
+    expect(panelButton(panel(), 'chat')).toMatch(/:11$/);
+    await click('panel', 'chat ' + panelButton(panel(), 'chat'));
+    expect(ctx.sessions.resumeFor(ctx.scope, alpha.cwd)).toBe('id-11');
+    expect(JSON.stringify(panel())).toContain('selected id-11');
     expect(ctx.agent.run).not.toHaveBeenCalled();
   });
 
@@ -481,9 +521,11 @@ describe('owner-only project and history controls', () => {
     ctx.agent.listSessions=list;
     const opening=click('panel','chat '+panelButton(first,'chat'));
     await vi.waitFor(()=>expect(list).toHaveBeenCalled());
-    await click('panel','project '+option(first,'project',routeToken(beta.cwd)));
+    await click('panel','projects '+panelButton(first,'projects'));
+    await click('panel','project '+option(updateCard.mock.calls.at(-1)![1],'project',routeToken(beta.cwd)));
     const next=updateCard.mock.calls.at(-1)![1];
-    await click('panel','project '+option(next,'project',routeToken(alpha.cwd)));
+    await click('panel','projects '+panelButton(next,'projects'));
+    await click('panel','project '+option(updateCard.mock.calls.at(-1)![1],'project',routeToken(alpha.cwd)));
     release(history);
     await opening;
     expect(ctx.workspaces.isBrowsing(ctx.scope)).toBe(true);
@@ -505,7 +547,12 @@ describe('owner-only project and history controls', () => {
     await click('panel','host '+option(entry,'host',first.hostId!));
     const host=updateCard.mock.calls.at(-1)![1];
     await click('panel','project '+option(host,'project',routeToken(first.cwd)));
+    const original=updateCard.mock.calls.at(-1)![1];
+    ctx.formValue={ session_query:'SESSION' };
+    await click('panel','search '+panelButton(original,'chat').split(':')[0]);
     const choices=updateCard.mock.calls.at(-1)![1];
+    expect(JSON.stringify(choices)).toContain('清空筛选');
+    expect(list).toHaveBeenCalledOnce();
     expect(ctx.workspaces.remoteEnabled(ctx.scope,first.cwd)).toBe(false);
     expect(ctx.workspaces.isBrowsing(ctx.scope)).toBe(true);
     expect(!!panelButton(choices,'create')).toBe(!readOnly);

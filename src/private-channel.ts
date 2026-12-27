@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { writeAtomicFile } from './config/atomic-file';
 import { paths } from './config/paths';
 import type { Project, ProjectBindingStore, TopicBinding } from './project/types';
+import { liveAccess } from './project/access';
 import { RemoteEndpoint } from './agent/codex/remote-endpoint';
 import { assertPrivateGroup, PrivateInbox, requireTestRoot } from './private-test';
 
@@ -12,6 +13,13 @@ import { assertPrivateGroup, PrivateInbox, requireTestRoot } from './private-tes
 export function matchesPrivateProject(project: Project | undefined, chatId: string): project is Project {
   if (!project || !chatId || project.chatId !== chatId) return false;
   try {
+    const access = liveAccess();
+    if (access?.autoAuthorize) {
+      if (!project.registryToken) return false;
+      const entry = access.require(project.cwd, project.registryToken);
+      return entry.cwd === project.cwd && entry.host === (project.hostId ?? 'local') &&
+        project.projectKey === entry.host + '::' + entry.root;
+    }
     if (project.cwd.startsWith('ssh://')) {
       const endpoint = new RemoteEndpoint(project.cwd);
       return project.hostId === endpoint.host && project.projectKey === endpoint.host + '::' + endpoint.root;
@@ -176,10 +184,11 @@ export class PrivateChannel {
       return;
     }
     if (!project) throw new Error('未绑定群聊');
-    const { projectKey, cwd } = project;
+    const { projectKey, cwd, registryToken } = project;
     await assertPrivateGroup(this.io,chatId,this.owner);
     const current=this.bindings?.findProjectByChat(chatId);
-    if (!matchesPrivateProject(current,chatId) || current.projectKey!==projectKey || current.cwd!==cwd)
+    if (!matchesPrivateProject(current,chatId) || current.projectKey!==projectKey || current.cwd!==cwd ||
+        current.registryToken !== registryToken)
       throw new Error('群聊绑定或项目授权已失效');
     if(current.homeMessageId) this.remember(chatId,current.homeMessageId);
   }

@@ -73,6 +73,11 @@ export interface CardDispatchDeps {
 export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
   const {value, tag, name, option} = deps.evt.action;
   let payload = value && typeof value === 'object' ? value as Record<string, unknown> : undefined;
+  // The form name binds a search to one revision. Never parse the user's
+  // query as a command, or use a project from the submitted form.
+  const search = tag === 'button' && /^search_([0-9a-f]{10})$/.exec(name ?? '');
+  if (search) payload = { cmd: 'panel.search', arg: search[1] };
+  else if (payload?.cmd === 'panel.search') return;
   if (tag === 'select_static') {
     const selector = name === 'panel_host' ? 'panel.host' : name === 'panel_project' ? 'panel.project' : undefined;
     const cmd = payload?.cmd ?? selector;
@@ -105,6 +110,9 @@ export async function handleCardAction(deps: CardDispatchDeps): Promise<void> {
   const resolved = await resolveScope(deps);
   if (!resolved) return;
   const { scope, threadId, mode, rootId } = resolved;
+  if (search && mode !== 'p2p') return;
+  if ((payload.cmd === 'dm.reply' || payload.cmd === 'dm.menu' || payload.cmd === 'model.select') &&
+      (mode !== 'p2p' || tag !== 'button' || typeof payload.arg !== 'string' || threadId)) return;
 
   // Access control. Operator must be on the same allowlists as message
   // senders. Silent drop — sending a denial card to an unauthorized user

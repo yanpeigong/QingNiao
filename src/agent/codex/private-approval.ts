@@ -9,7 +9,7 @@ const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v ===
 
 // The approval card uses plain text. Preserve whitespace and quote controls so
 // values from a command or its justification cannot impersonate another field.
-function quoted(value: unknown): string {
+export function quoted(value: unknown): string {
   return JSON.stringify(value).replace(/[\p{Cf}\p{Zl}\p{Zp}\u007f-\u009f<>]/gu, ch =>
     ch.split('').map(c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')).join(''));
 }

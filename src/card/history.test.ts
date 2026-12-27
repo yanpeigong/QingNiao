@@ -36,31 +36,41 @@ function render(data: HistoryCardData) {
     Object.values(node).forEach(visit);
   }
   visit(card);
-  return { card, json: JSON.stringify(card), callbacks, text, roles, actions, tags };
+  const visible = JSON.stringify(card, (_, node) =>
+    node?.tag === 'collapsible_panel' && node.expanded === false ? node.header : node);
+  return { card, json: JSON.stringify(card), visible, callbacks, text, roles, actions, tags };
 }
 
 describe('owner-only dialogue cards', () => {
-  it('puts the reply form above the transcript and rotates its name with the visible revision', () => {
+  it('prefers native chat, keeping an optional folded form scoped to the current revision', () => {
     const data = { ...input(turn('latest answer')), direct: true, composer: true };
     data.page.nextCursor = 'private-cursor';
-    const { card, json, actions, tags } = render(data);
+    const { card, json, visible, actions, tags } = render(data);
     expect(card).toMatchObject({
+      header: { template: 'default', title: { content: '对话历史 · 测试对话' } },
       body: { elements: expect.arrayContaining([{
         tag: 'form', name: 'ask_abcdef', vertical_spacing: 'small',
-        elements: [
-          expect.objectContaining({
-            tag: 'input', name: 'codex_prompt', required: true,
-            input_type: 'multiline_text', rows: 2, max_length: 1000,
-          }),
-          {
-            tag: 'button', name: 'send_abcdef', form_action_type: 'submit', width: 'fill',
-            type: 'primary_filled', text: { tag: 'plain_text', content: '发送' },
-          },
-        ],
+        elements: [expect.objectContaining({
+          tag: 'collapsible_panel', expanded: false,
+          elements: [
+            expect.objectContaining({
+              tag: 'input', name: 'codex_prompt', required: true,
+              input_type: 'multiline_text', rows: 2, max_length: 1000,
+            }),
+            {
+              tag: 'button', name: 'send_abcdef', form_action_type: 'submit', width: 'fill',
+              type: 'primary_filled', text: { tag: 'plain_text', content: '发送' },
+            },
+          ],
+        })],
       }]) },
     });
     expect(tags.filter(t => t === 'form')).toHaveLength(1);
-    expect(json.indexOf('codex_prompt')).toBeLessThan(json.indexOf('latest answer'));
+    expect(visible).toContain('飞书底部');
+    expect(visible).toContain('latest answer');
+    expect(visible).toContain('在卡片内发送');
+    expect(visible).not.toMatch(/codex_prompt|send_abcdef|更早对话|暂停同步|刷新/);
+    expect(visible.match(/"tag":"button"/g)).toHaveLength(2);
     expect(json).not.toMatch(/internal-thread-id|private-cursor|private-path/);
     expect(actions).toContain('abcdef older');
     expect(json).toContain('换会话');
@@ -78,19 +88,25 @@ describe('owner-only dialogue cards', () => {
     ]) {
       const view = { ...data, ...state };
       expect(render(view).tags).not.toContain('form');
+      expect(render(view).actions).not.toContain('abcdef more');
       expect(render({ ...view, pending: { prompt: 'hidden', status: 'busy', taskId: 'task' } }).json)
         .not.toMatch(/hidden|busy|task.stop|codex_prompt/);
     }
   });
 
-  it('starts a blank draft with only send and switch controls, never a previous transcript', () => {
+  it('starts with native input, session switching and settings on a blank draft, never a previous transcript', () => {
     const data = { ...input(turn('old answer')), direct: true, composer: true, draft: true };
     data.page.nextCursor = 'older';
-    const { json, callbacks } = render(data);
+    const { json, visible, callbacks } = render(data);
     expect(json).toContain('第一条消息');
     expect(json).toContain('换会话');
     expect(json).not.toMatch(/old answer|暂无|同步|刷新|最近|更早对话/);
-    expect(callbacks).toEqual([{ type: 'callback', value: { cmd: 'panel.sessions', arg: 'abcdef' } }]);
+    expect(visible).toContain('想让 Codex 做什么？');
+    expect(visible).not.toContain('codex_prompt');
+    expect(callbacks).toEqual([
+      { type: 'callback', value: { cmd: 'panel.sessions', arg: 'abcdef' } },
+      { type: 'callback', value: { cmd: 'history.nav', arg: 'abcdef more' } },
+    ]);
   });
 
   it('replaces the composer with literal pending text and only allows stopping an identified task', () => {
@@ -105,7 +121,39 @@ describe('owner-only dialogue cards', () => {
     const running = render({ ...data, pending: { ...pending, taskId: 'task_123' } });
     expect(running.tags).not.toContain('markdown');
     expect(running.json).toContain('停止任务');
+    expect(running.json).toContain('直接发文字即可补充要求');
+    expect(queued.json).not.toContain('直接发文字即可补充要求');
     expect(running.callbacks).toEqual([{ type: 'callback', value: { cmd: 'task.stop', arg: 'task_123' } }]);
+  });
+
+  it('keeps the latest DM compact without losing turns, controls, or the original expansion index', () => {
+    const data = { ...input(...Array.from({ length: 10 }, (_, i) => turn('answer ' + i))),
+      direct: true, composer: true };
+    data.page.turns[8]!.messages.splice(1, 0, { role: 'assistant', text: 'checking' });
+    data.page.nextCursor = 'private-cursor';
+    const first = render(data);
+    expect(first.text).toEqual(['我的问题', 'answer 9', '我的问题', 'answer 8']);
+    expect(first.actions).toEqual(['abcdef', 'abcdef more', 'abcdef refresh', 'abcdef stop', 'abcdef all', 'abcdef expand 8 0']);
+    expect(first.json).toContain('最近 2 轮');
+    expect(first.json).toContain('本页全部 10 轮');
+    expect(first.json).toContain('换会话');
+    expect(first.visible).toContain('answer 9');
+    expect(first.visible).toContain('历史与同步');
+    expect(first.visible).not.toMatch(/answer 8|展开全文|刷新|暂停同步|codex_prompt/);
+    expect(first.json).not.toMatch(/private-cursor|answer 7/);
+    const all = render({ ...data, showAll: true });
+    expect(all.text).toHaveLength(20);
+    expect(all.actions).toContain('abcdef collapse');
+    expect(all.actions).toContain('abcdef older');
+    expect(all.visible).toContain('answer 0');
+    expect(all.visible).not.toContain('codex_prompt');
+    const older = render({ ...data, pageIndex: 1 });
+    expect(older.text).toEqual(all.text);
+    expect(older.actions).not.toContain('abcdef all');
+    expect(older.actions).toContain('abcdef latest');
+    const running = render({ ...data, showAll: true, pending: { prompt: 'request', status: 'working' } });
+    expect(running.text).toEqual(['request', 'working', '我的问题', 'answer 9']);
+    expect(running.actions).toEqual([]);
   });
 
   it('shows all ten turns newest first, keeping stable expand indices and opaque cursors on the bridge', () => {
@@ -188,7 +236,11 @@ describe('owner-only dialogue cards', () => {
     const data = { ...input(...Array.from({ length: 10 }, () => turn(raw, raw))),
       project: raw, title: raw, notice: raw, revision: 'r'.repeat(64), pageIndex: 1, preview: true };
     data.page.nextCursor = 'next';
-    for (const { json, tags } of [render(data), render({ ...data, expanded: { turn: 4, part: 1 } })]) {
+    for (const { json, tags } of [
+      render(data), render({ ...data, expanded: { turn: 4, part: 1 } }),
+      render({ ...data, direct: true, showAll: true, composer: true, pageIndex: 0, preview: false }),
+      render({ ...data, direct: true, showAll: true, pageIndex: 0 }),
+    ]) {
       expect(Buffer.byteLength(json)).toBeLessThan(28_000);
       expect(tags.length).toBeLessThan(200);
     }

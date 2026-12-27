@@ -21,7 +21,7 @@ export type AgentUiRequest =
   | { id: string; method: 'input'; title: string; placeholder?: string; timeout?: number }
   | { id: string; method: 'editor'; title: string; prefill?: string; promptStyle?: boolean }
   | { id: string; method: 'form'; title: string; questions: AgentUiQuestion[]; timeout?: number }
-  | { id: string; method: 'approval'; title: string; message: string; decisions: AgentApprovalDecision[]; approvalScope?: 'turn'; timeout?: number };
+  | { id: string; method: 'approval'; title: string; message: string; decisions: AgentApprovalDecision[]; approvalScope?: 'turn' | 'desktop'; timeout?: number };
 
 export type AgentUiResponse =
   | { value: string }
@@ -106,7 +106,19 @@ export type AgentEvent =
   | { type: 'done'; sessionId?: string }
   | { type: 'error'; message: string };
 
+export interface AgentModel {
+  model: string;
+  displayName: string;
+  isDefault: boolean;
+  efforts: string[];
+  defaultEffort?: string;
+}
+
 export interface AgentRunOptions {
+  /** Owner DM only. Recheck the original selection before a one-message handoff. */
+  desktopContinuation?: { current(): boolean };
+  /** Optional in-memory preview, only for the authenticated browser run. */
+  onTurnDiff?(diff: string): void;
   prompt: string;
   /** Stable client-side id for the user message that starts this turn. */
   clientUserMessageId?: string;
@@ -115,6 +127,8 @@ export interface AgentRunOptions {
   cwd?: string;
   sessionId?: string;
   model?: string;
+  /** Reasoning effort offered by the selected model. */
+  effort?: string;
   permissionMode?: 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan';
   /** Local image paths to pass to agents that support native image flags. */
   imagePaths?: string[];
@@ -133,6 +147,8 @@ export interface AgentRunOptions {
 }
 
 export interface AgentRun {
+  /** The desktop owns execution. Stopping this run would only stop observing it. */
+  readonly desktopRunning?: boolean;
   readonly events: AsyncIterable<AgentEvent>;
   stop(): Promise<void>;
   respondToUi?(requestId: string, response: AgentUiResponse): boolean;
@@ -161,6 +177,8 @@ export interface AgentAdapter {
   readonly displayName: string;
   isAvailable(): Promise<boolean>;
   run(opts: AgentRunOptions): AgentRun;
+  /** Models exposed by the selected project's own host and account. */
+  listModels?(cwd: string): Promise<AgentModel[]>;
   listSessions?(cwd: string): Promise<import('../project/types').SessionSummary[]>;
   /** Read-only access to archived sessions of a specific project. */
   listArchivedSessions?(cwd: string): Promise<import('../project/types').SessionSummary[]>;

@@ -8,6 +8,8 @@ interface ProjectBindingData {
   version: 1;
   projects: Record<string, Project>;
   topics: Record<string, TopicBinding>;
+  /** Previous desktop identities stay on disk, outside all live lookups. */
+  retired?: Array<{ project: Project; topics: TopicBinding[] }>;
 }
 
 const emptyData = (): ProjectBindingData => ({ version: 1, projects: {}, topics: {} });
@@ -28,6 +30,7 @@ export class JsonProjectBindingStore implements ProjectBindingStore {
         version: 1,
         projects: parsed.projects ?? {},
         topics: parsed.topics ?? {},
+        retired: parsed.retired,
       };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
@@ -38,6 +41,8 @@ export class JsonProjectBindingStore implements ProjectBindingStore {
   async bindProject(projectKey: string, chatId: string): Promise<void> {
     const current = this.data.projects[projectKey];
     if (!current) throw new Error(`project not found: ${projectKey}`);
+    if (this.data.retired?.some(entry => entry.project.chatId === chatId))
+      throw new Error('该群对应的项目登记已失效，请创建新群。');
     const existing = Object.values(this.data.projects).find((project) => project.chatId === chatId && project.projectKey !== projectKey);
     if (existing) throw new Error(`chat already belongs to project: ${existing.projectKey}`);
     this.data.projects[projectKey] = { ...current, chatId };
@@ -45,11 +50,48 @@ export class JsonProjectBindingStore implements ProjectBindingStore {
   }
 
   registerProjects(projects: Project[]): void {
-    for (const project of projects) {
-      const existing = this.data.projects[project.projectKey];
-      this.data.projects[project.projectKey] = { ...project, chatId: existing?.chatId, homeMessageId: existing?.homeMessageId };
+    if (this.mergeProjects(projects)) this.schedulePersist();
+  }
+
+  /** Call only with a complete, successfully verified desktop snapshot. */
+  syncDesktopProjects(projects: Project[], trustedLegacyKeys: ReadonlySet<string> = new Set()): void {
+    const current = projects.filter(p => !p.pending && p.registryToken);
+    const keys = new Set(current.map(p => p.projectKey));
+    let removed = false;
+    for (const old of Object.values(this.data.projects)) {
+      if (keys.has(old.projectKey)) continue;
+      this.retire(old);
+      removed = true;
     }
-    this.schedulePersist();
+    if (this.mergeProjects(current, trustedLegacyKeys) || removed) this.schedulePersist();
+  }
+
+  private retire(project: Project) {
+    const topics = this.topicsForProject(project.projectKey);
+    if (project.chatId || project.homeMessageId || topics.length) {
+      (this.data.retired ??= []).push({ project, topics });
+      for (const t of topics) delete this.data.topics[topicKey(t.chatId, t.topicId)];
+    }
+    delete this.data.projects[project.projectKey];
+  }
+
+  private mergeProjects(projects: Project[], trustedLegacyKeys?: ReadonlySet<string>) {
+    let changed = false;
+    for (const project of projects) {
+      const key = project.projectKey;
+      let old = this.data.projects[key];
+      const migrate = !old?.registryToken && project.registryToken && trustedLegacyKeys?.has(key);
+      if (old && (old.cwd !== project.cwd || (old.hostId ?? 'local') !== (project.hostId ?? 'local') ||
+          (old.registryToken !== project.registryToken && !migrate))) {
+        this.retire(old);
+        old = undefined;
+      }
+      const next = { ...project, chatId: old?.chatId, homeMessageId: old?.homeMessageId };
+      if (JSON.stringify(next) === JSON.stringify(old)) continue;
+      this.data.projects[key] = next;
+      changed = true;
+    }
+    return changed;
   }
 
   async bindProjectHomeMessage(projectKey: string, messageId: string): Promise<void> {
@@ -60,6 +102,10 @@ export class JsonProjectBindingStore implements ProjectBindingStore {
   }
 
   async bindTopic(binding: TopicBinding): Promise<void> {
+    const project = this.data.projects[binding.projectKey];
+    if ((project?.registryToken && project.chatId !== binding.chatId) ||
+        this.data.retired?.some(entry => entry.project.chatId === binding.chatId))
+      throw new Error('该话题不属于当前项目群。');
     const key = topicKey(binding.chatId, binding.topicId);
     const current = this.data.topics[key];
     if (current && (current.codexThreadId !== binding.codexThreadId ||

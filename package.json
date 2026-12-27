@@ -35,9 +35,10 @@
     "LICENSE"
   ],
   "scripts": {
-    "dev": "tsup --watch",
+    "dev": "tsup --watch src",
     "build": "tsup",
-    "typecheck": "tsc --noEmit",
+    "preview:mobile": "node src/mobile/build.mjs && node test/mobile-preview.mjs",
+    "typecheck": "tsc --noEmit && node --check src/mobile/web/app.js && node --check test/mobile-preview.mjs",
     "test": "vitest run --exclude \".tools/**\"",
     "check": "pnpm typecheck && pnpm test && pnpm build && node dist/cli.js --version",
     "audit": "pnpm audit --audit-level=high --registry=https://registry.npmjs.org",

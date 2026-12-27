@@ -9,10 +9,13 @@ import {
 } from '../../daemon/service-adapter';
 import { readAndPrune, type ProcessEntry } from '../../runtime/registry';
 import { preFlightChecks } from '../preflight';
+import { parseWebOptions } from '../web-options';
 
 export interface ServiceStartOptions {
   /** Skip lark-cli auto-install + bind during `start`. */
   skipCheckLarkCli?: boolean;
+  web?: string;
+  webPort?: string;
 }
 
 /**
@@ -159,6 +162,8 @@ async function reportConnectAfter(
  * they've switched runtime versions or updated their PATH since last install.
  */
 export async function runServiceStart(opts: ServiceStartOptions = {}): Promise<void> {
+  const web = parseWebOptions(opts);
+  if (web && process.platform !== 'darwin') throw Error('仅 macOS 后台服务支持 --web 和 --web-port。');
   const adapter = requireAdapter('start');
   await ensureBridgeConfigured();
   // Run the same lark-cli check as `bridge run` BEFORE writing the
@@ -167,7 +172,7 @@ export async function runServiceStart(opts: ServiceStartOptions = {}): Promise<v
   // it) will be non-TTY and would silently skip the install.
   await preFlightChecks({ skipCheckLarkCli: opts.skipCheckLarkCli });
 
-  await adapter.install();
+  await adapter.install(web);
 
   // If already running, stop first so start operations don't race.
   if (adapter.isRunning()) {
@@ -236,8 +241,8 @@ export async function runServiceStop(): Promise<void> {
 /**
  * `bridge restart` — bounce the running daemon in place.
  *
- * If the service is not running (stopped or never started), behaves like
- * `start` and goes through the full install + start path.
+ * Reuse the installed definition, including any mobile web arguments, even
+ * when the service is currently stopped.
  */
 export async function runServiceRestart(): Promise<void> {
   const adapter = requireAdapter('restart');

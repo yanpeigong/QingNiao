@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+  <meta name="theme-color" content="#ffffff">
+  <title>青鸟 · Codex</title>
+  <link rel="icon" href="/logo.png">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div id="connecting" role="status">
+    <img class="mark" src="/logo.png" alt="">
+    正在连接青鸟…
+  </div>
+  <main id="login" hidden>
+    <form id="pair">
+      <img class="mark" src="/logo.png" alt="">
+      <h1>连接青鸟</h1>
+      <p>在飞书私聊发送「网页」，点「打开网页」<br>即可连接。也可以输入 8 位备用码。</p>
+      <input id="pin" type="text" inputmode="numeric" pattern="[0-9]{8}" required maxlength="8"
+        autocomplete="one-time-code" placeholder="8 位备用码" aria-label="备用配对码">
+      <button class="primary" type="submit">连接 Codex</button>
+      <small id="pairError" role="alert"></small>
+    </form>
+  </main>
+  <main id="app" hidden>
+    <button id="shade" aria-label="收起侧栏" tabindex="-1"></button>
+    <aside id="sidebar" aria-label="会话列表">
+      <div class="brand"><img src="/logo.png" alt="">青鸟
+        <button class="icon" data-icon="panel" id="hide" aria-label="收起侧栏"></button>
+      </div>
+      <button id="project" class="wide"><i data-icon="folder"></i>
+        <span><b id="projectName">选择项目</b><small id="host"></small></span><i data-icon="swap"></i>
+      </button>
+      <button class="wide" id="new"><i data-icon="new"></i>新会话</button>
+      <label class="search"><i data-icon="search"></i>
+        <input type="search" id="query" placeholder="搜索会话" aria-label="搜索会话">
+      </label>
+      <div id="sessions"></div>
+      <div class="account">
+        <span><i data-icon="shield"></i><span id="connection">飞书已配对</span></span>
+        <button class="icon" data-icon="refresh" id="reload" aria-label="刷新会话列表" title="刷新会话列表"></button>
+        <button class="icon" data-icon="logout" id="logout" aria-label="退出登录" title="退出登录"></button>
+      </div>
+    </aside>
+    <section id="chat" aria-label="Codex 对话">
+      <header>
+        <button class="icon" data-icon="panel" id="show" aria-label="展开侧栏"></button>
+        <button id="where" aria-label="切换项目">
+          <strong id="title">新会话</strong>
+          <small id="subtitle"></small>
+        </button>
+        <button class="icon" id="refresh" data-icon="refresh" title="刷新会话" aria-label="刷新会话"></button>
+        <button class="icon" id="compose" data-icon="new" title="新会话" aria-label="新会话"></button>
+      </header>
+      <div id="stream" tabindex="0">
+        <div class="content">
+          <button id="older" hidden>查看更早的对话</button>
+          <div id="transcript"></div>
+          <div id="progress"></div>
+        </div>
+        <div id="welcome" hidden>
+          <img class="mark" src="/logo.png" alt="">
+          <h1 id="greeting">想让 Codex 做什么？</h1>
+          <div id="ideas">
+            <button data-text="帮我梳理项目结构，介绍主要模块和入口。"><i data-icon="folder"></i>梳理项目</button>
+            <button data-text="检查当前未提交的改动，先列出潜在问题，不要修改代码。"><i data-icon="review"></i>检查改动</button>
+            <button data-text="运行项目测试并总结结果。如果有失败项，先分析原因。"><i data-icon="play"></i>运行测试</button>
+          </div>
+          <button id="choose" class="primary">选择项目</button>
+        </div>
+      </div>
+      <footer>
+        <button id="latest" class="icon" data-icon="down" aria-label="回到最新" hidden></button>
+        <div id="note" role="status" hidden></div>
+        <form id="ask">
+          <textarea id="input" rows="1" maxlength="6000" aria-label="给 Codex 发送消息" placeholder="给 Codex 发送消息"></textarea>
+          <div class="tools">
+            <button id="model" type="button"><i data-icon="tune"></i><span id="modelName">跟随 Codex</span><i data-icon="chevron"></i></button>
+            <button id="diff" type="button" hidden>查看改动</button>
+            <button id="stop" class="icon" type="button" data-icon="stop" title="停止任务" aria-label="停止任务" hidden></button>
+            <button id="send" class="icon" type="submit" data-icon="up" title="发送" aria-label="发送" disabled></button>
+          </div>
+        </form>
+      </footer>
+    </section>
+    <dialog id="sheet" aria-labelledby="heading">
+      <div class="bar"><h2 id="heading"></h2><button class="icon" id="close" data-icon="close" aria-label="关闭"></button></div>
+      <div id="options"></div>
+    </dialog>
+  </main>
+  <noscript>请启用 JavaScript 后再打开青鸟。</noscript>
+</body>
+</html>

@@ -36,6 +36,12 @@ export function agentForRoute(local:AgentAdapter, cwd:string):AgentAdapter {
     async isAvailable() {
       try { await this.listSessions!(cwd); return true; } catch {return false;}
     },
+    async listModels(path) {
+      check(path);
+      const models = await using(agent => agent.listModels(endpoint.root));
+      check(path);
+      return models;
+    },
     async listSessions(path) {
       check(path);
       return using(async agent=>{
@@ -100,7 +106,7 @@ export function agentForRoute(local:AgentAdapter, cwd:string):AgentAdapter {
       const agent=create();
       const job=agent.run({
         cwd:endpoint.root, sessionId:opts.sessionId, title:opts.title, prompt:opts.prompt,
-        clientUserMessageId:opts.clientUserMessageId,
+        clientUserMessageId:opts.clientUserMessageId, model:opts.model, effort:opts.effort, onTurnDiff:opts.onTurnDiff,
       });
       return {
         ...job,

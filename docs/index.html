@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="oklch(96% 0.02 95)">
-  <meta name="description" content="青鸟把飞书私聊与 Mac 或服务器上的 Codex 会话连接起来。选项目，读历史，在同一张卡片里继续聊。">
+  <meta name="description" content="青鸟把飞书私聊与 Mac 或服务器上的 Codex 会话连接起来。选项目，读历史，在飞书底部直接发消息。">
   <meta property="og:title" content="QingNiao · 青鸟">
   <meta property="og:description" content="离开书桌，也能在飞书里继续 Mac 和服务器上的 Codex 会话。">
   <meta property="og:type" content="website">
@@ -877,7 +877,7 @@
         <div>
           <p class="kicker">蓬山此去无多路，青鸟殷勤为探看。</p>
           <h1 aria-label="QingNiao · 青鸟">QingNiao<strong>青鸟</strong></h1>
-          <p class="hero-copy">人已离开书桌，话还可以接着说。私聊青鸟，发「项目」，选中 Mac 或服务器上的项目，点开 Codex 会话。读完上文，就在卡片里写下下一句。</p>
+          <p class="hero-copy">人已离开书桌，话还可以接着说。私聊青鸟，发「项目」，选中 Mac 或服务器上的项目，点开 Codex 会话。读完上文，直接在飞书底部写下下一句。</p>
           <div class="hero-actions">
             <a class="button" href="https://github.com/yanpeigong/QingNiao/blob/main/AGENT_INSTALL.md" target="_blank" rel="noreferrer">查看安装说明 <span aria-hidden="true">↗</span></a>
             <a class="button secondary" href="#capabilities">了解用法</a>
@@ -1164,13 +1164,13 @@
 
     <section class="section" id="capabilities">
       <div class="section-heading">
-        <h2>一张卡片，接着聊</h2>
-        <p>用手机打开飞书，私聊青鸟。选中会话后，历史、提问和答复都在这张卡片里。</p>
+        <h2>在飞书里接着聊</h2>
+        <p>用手机打开飞书，私聊青鸟。选中会话后就能直接发消息。进度和回答会在同一条回复里更新。</p>
       </div>
       <div class="runway">
-        <article class="runway-step"><h3>选项目</h3><p>发送「项目」，选本地 Mac 或服务器，再选项目。首次使用时，核对主机和目录，点「授权此项目」。</p></article>
-        <article class="runway-step"><h3>读上文</h3><p>点会话标题查看历史，点「展开全文」读长回复和代码。想从头开始，就点「新会话」。</p></article>
-        <article class="runway-step"><h3>在卡片里聊</h3><p>在卡片内输入，点「发送」。进度和回复会原地更新。点「换会话」切换显示，原来的记录依然保留。</p></article>
+        <article class="runway-step"><h3>选项目</h3><p>发送「项目」，选本地 Mac 或服务器，再选项目。可跟随 Codex 自动授权。手动模式下，请核对主机和目录后点「授权此项目」。</p></article>
+        <article class="runway-step"><h3>读上文</h3><p>输入关键词搜索会话，点标题查看历史，点「展开全文」读长回复和代码。想从头开始，就点「新会话」。</p></article>
+        <article class="runway-step"><h3>直接发消息</h3><p>运行中直接发文字补充要求。点「查看改动」读代码，点「更多」切换项目或设置模型。</p></article>
         <article class="runway-step"><h3>处理审批</h3><p>需要确认时，青鸟会单独发来审批卡。核对主机、目录和命令后再决定是否批准。要中断任务，发送 <code>/stop</code>。</p></article>
       </div>
     </section>
@@ -1179,7 +1179,7 @@
 
   <section class="proof-band" aria-label="技术边界">
     <div class="shell proof-row">
-      <div class="proof-item"><strong>私聊卡片</strong><span>切换会话时，卡片只显示新选中的对话。</span></div>
+      <div class="proof-item"><strong>会话菜单</strong><span>发送「菜单」切换会话、查看历史和任务。</span></div>
       <div class="proof-item"><strong>普通消息</strong><span>在飞书底部发送的内容会留在私聊记录里。</span></div>
       <div class="proof-item"><strong>私人项目群</strong><span>一个群对应一个项目，一个话题对应一个会话。</span></div>
     </div>
@@ -1260,6 +1260,7 @@ https://github.com/yanpeigong/QingNiao/blob/main/AGENT_INSTALL.md
         <details><summary>需要一台公网服务器吗？</summary><p>不需要。青鸟在 Mac 上运行，主动连接飞书。开发机无需公网 IP、域名或入站端口。</p></details>
         <details><summary>页面上的按钮会直接创建飞书应用吗？</summary><p>不会。本页提供安装说明和可复制的安装任务。真正的创建与授权通过本机 CLI 拉起飞书官方确认页完成，避免凭据经过介绍页服务器。</p></details>
         <details><summary>一个群里的多个任务会串线吗？</summary><p>项目群中的每个飞书原生话题都绑定一个独立 Codex Session。青鸟在本机保存话题与会话的对应关系，重启后可以继续。</p></details>
+        <details><summary>可以在手机网页上聊天吗？</summary><p>可以。启用网页后，用绑定账号在飞书私聊发送「网页」，点「打开网页」自动配对。也可打开卡片里的纯网址，输入 8 位备用码。两种方式共用一次配对机会，最多 5 分钟有效。请勿转发卡片或复制按钮链接。临时隧道 2 小时后自动关闭，授权与审批仍在飞书中处理。</p></details>
         <details><summary>安装时会申请哪些飞书能力？</summary><p>主要用于收发话题消息、创建私有项目群、更新进度卡片、处理审批按钮，以及读取用户主动发送的文件。飞书官方确认页会展示完整差异，只有用户确认后才生效。</p></details>
         <details><summary>谁可以控制我的本机 Agent？</summary><p>仅限绑定的飞书账号。请将飞书应用的可用范围限制为自己，避免向项目群添加其他成员或机器人。</p></details>
       </div>

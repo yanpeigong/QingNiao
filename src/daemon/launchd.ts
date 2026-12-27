@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { dirname } from 'node:path';
+import type { ServiceWebOptions } from './service-adapter';
 import {
   LAUNCH_AGENT_LABEL,
   daemonLogDir,
@@ -20,6 +21,7 @@ export interface PlistInputs {
    * tools (lark-cli, OMP) can be resolved by name. launchd defaults
    * to a very minimal PATH otherwise. */
   envPath: string;
+  web?: ServiceWebOptions;
 }
 
 export function buildPlist(inputs: PlistInputs): string {
@@ -29,6 +31,9 @@ export function buildPlist(inputs: PlistInputs): string {
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+  const args = [inputs.nodePath, inputs.bridgeEntryPath, 'run'];
+  if (inputs.web) args.push('--web', inputs.web.origin, '--web-port', String(inputs.web.port));
+  const proxy = inputs.web?.origin === 'quick' ? inputs.web.quickProxy : undefined;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -37,9 +42,7 @@ export function buildPlist(inputs: PlistInputs): string {
     <string>${LAUNCH_AGENT_LABEL}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>${escape(inputs.nodePath)}</string>
-        <string>${escape(inputs.bridgeEntryPath)}</string>
-        <string>run</string>
+${args.map(arg => `        <string>${escape(arg)}</string>`).join('\n')}
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -52,14 +55,16 @@ export function buildPlist(inputs: PlistInputs): string {
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>${escape(inputs.envPath)}</string>
+        <string>${escape(inputs.envPath)}</string>${proxy ? `
+        <key>QINGNIAO_QUICK_PROXY</key>
+        <string>${escape(proxy)}</string>` : ''}
     </dict>
 </dict>
 </plist>
 `;
 }
 
-export async function writePlist(): Promise<void> {
+export async function writePlist(web?: ServiceWebOptions): Promise<void> {
   const bridgeEntryPath = process.argv[1];
   if (!bridgeEntryPath) {
     throw new Error('cannot determine bridge entry path (process.argv[1] is empty)');
@@ -68,6 +73,7 @@ export async function writePlist(): Promise<void> {
     nodePath: process.execPath,
     bridgeEntryPath,
     envPath: process.env.PATH ?? '',
+    web,
   });
   const plistPath = launchAgentPlistPath();
   await mkdir(dirname(plistPath), { recursive: true });

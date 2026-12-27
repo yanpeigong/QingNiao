@@ -8,7 +8,9 @@ import { RemoteEndpoint } from '../agent/codex/remote-endpoint';
 import { paths } from '../config/paths';
 import type { AppConfig } from '../config/schema';
 import { personalPreferences, PROJECT_ROOTS, requireTestRoot } from '../private-test';
+import { WorkspaceStore } from '../workspace/store';
 import { ProjectAccess, grantProject, startProjectAccess } from './access';
+import * as accessModule from './access';
 import { LocalProjectCatalog } from './catalog';
 import type { Candidate } from './desktop-snapshot';
 import { syncTitles } from './remote-sync';
@@ -25,6 +27,89 @@ const one = (key: string, cwd: string, name: string): Candidate => ({
 });
 
 describe('one-click project access', () => {
+  it('migrates only verified saved DMs and never reuses a selection for a replaced or re-added project', async () => {
+    const file = at('auto-selections.json');
+    const a = one('a', '/first', 'One'), b = one('b', '/other', 'Two');
+    let projects = [a,b];
+    const open = () => new ProjectAccess(owner,'app',[a.cwd],file,()=>({projects,hosts:[]}),{autoAuthorize:true});
+    const wsFile = at('dm-selection.json');
+    const ws = new WorkspaceStore(wsFile);
+    ws.setCwd('old',a.cwd);
+    ws.setCwd('unknown',b.cwd);
+    const live = vi.spyOn(accessModule,'liveAccess');
+    try {
+      const access = open();
+      live.mockReturnValue(access);
+      expect(access.refresh()).toBe(true);
+      expect(ws.syncDesktopSelections(access)).toEqual(['unknown']);
+      expect(ws.cwdFor('old')).toBe(a.cwd);
+      expect(ws.cwdFor('unknown')).toBeUndefined();
+      ws.setCwd('new',b.cwd);
+      await ws.flush();
+      const reboot = open();
+      live.mockReturnValue(reboot);
+      const next = new WorkspaceStore(wsFile);
+      await next.load();
+      expect(reboot.refresh()).toBe(true);
+      expect(next.cwdFor('new')).toBe(b.cwd);
+      projects = [one('changed',a.cwd,a.name)];
+      expect(reboot.refresh()).toBe(true);
+      projects.push(b);
+      expect(reboot.refresh()).toBe(true);
+      expect(next.cwdFor('old')).toBeUndefined();
+      expect(next.cwdFor('new')).toBeUndefined();
+      expect(next.syncDesktopSelections(reboot)).toEqual(['old','new']);
+      await next.flush();
+    } finally { live.mockRestore(); }
+  });
+
+  it('follows verified entries without making automatic grants permanent in manual mode', () => {
+    const file = at('auto.json');
+    const a = one('seed','/first','One'), b = one('other','/other','Two');
+    let projects = [a, b];
+    let online = true;
+    const open = (autoAuthorize: boolean) => new ProjectAccess(owner,'app',[a.cwd],file,()=>{
+      if (!online) throw new Error('unavailable');
+      return { projects, hosts: [] };
+    }, { autoAuthorize });
+    const auto = open(true);
+    expect(auto.approvedLocalRoots()).toEqual([a.cwd,b.cwd]);
+    expect(auto.manuallyGranted(a.cwd)).toBe(true);
+    expect(auto.manuallyGranted(b.cwd)).toBe(false);
+    const token = auto.token(b.cwd);
+    online = false;
+    expect(auto.approvedLocalRoots()).toEqual([]);
+    expect(() => auto.require(b.cwd,token)).toThrow();
+    online = true;
+    const reboot = open(true);
+    expect(reboot.require(b.cwd,token)).toEqual(b);
+    projects = [a,one('replacement', b.cwd, b.name)];
+    expect(() => reboot.require(b.cwd,token)).toThrow();
+    const replacement = reboot.token(b.cwd);
+    expect(open(true).require(b.cwd,replacement).identity).toBe(projects[1]!.identity);
+    expect(open(false).approvedLocalRoots()).toEqual([a.cwd]);
+    expect(() => open(false).require(b.cwd)).toThrow();
+    expect(readFileSync(file,'utf8')).not.toMatch(/ou_only|first|other/);
+  });
+
+  it('denies automatic grants if persistence fails or the saved registration is malformed', () => {
+    const file = at('broken-auto.json');
+    let projects = [one('one','/first','One')];
+    const open = () => new ProjectAccess(owner,'app',[],file,()=>({projects,hosts:[]}),{autoAuthorize:true});
+    const auto = open();
+    expect(auto.refresh()).toBe(true);
+    const original = readFileSync(file,'utf8');
+    renameSync(file, file+'.saved');
+    mkdirSync(file);
+    projects = [one('two','/second','Two')];
+    expect(auto.refresh()).toBe(false);
+    expect(() => auto.require('/second')).toThrow();
+    expect(() => auto.require('/first')).toThrow();
+    rmdirSync(file);
+    writeFileSync(file, JSON.stringify({...JSON.parse(original), registrations:{bad:'token'}}), {mode:0o600});
+    expect(open).toThrow();
+  });
+
   it('migrates only present seeds once, handles outages and invalidates changed identities', () => {
     const file = at('first.json');
     const a = one('a','/first','A'), b = one('b','/second','B');

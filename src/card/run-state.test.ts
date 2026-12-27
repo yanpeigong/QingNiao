@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { initialState, reduce } from './run-state';
+import { initialState, reduce, visibleReply } from './run-state';
 
 describe('run-state agent UI integration', () => {
   it('pauses the footer while waiting for native UI input', () => {
@@ -8,9 +8,10 @@ describe('run-state agent UI integration', () => {
       request: { id: 'ui-1', method: 'input', title: 'Need input', placeholder: 'value' },
     });
 
+    expect(visibleReply(state)).toBe('');
     expect(state.footer).toBe('waiting_input');
     expect(state.blocks.at(-1)).toEqual({
-      kind: 'text',
+      kind: 'text', interaction: true,
       content: '助手需要用户交互：**Need input**\n\n已发送交互卡片，请在那里完成操作。',
       streaming: false,
     });

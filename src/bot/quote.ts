@@ -21,11 +21,19 @@ export interface QuotedContext {
   rawContentType: string;
 }
 
-function historyMessage(item: ApiMessageItem) {
+export function containsPairingLink(value: string) {
+  return /(?:#|%23)pair(?:=|%3d)[\w-]{43}/i.test(value);
+}
+
+function privateCard(item: ApiMessageItem) {
   // Some card representations omit actions and the notification summary,
-  // leaving only the visible heading.
-  return item.msg_type === 'interactive' &&
-    /history\.nav|Codex 对话历史|对话历史 · /.test(item.body?.content ?? '');
+  // leaving only the visible heading. Never expand a pairing card into a
+  // prompt, including quoted cards nested in a forwarded message.
+  if (item.msg_type !== 'interactive') return false;
+  const raw = item.body?.content ?? '';
+  return /history\.nav|Codex 对话历史|对话历史 · |dm\.(?:reply|menu)|model\.select|Codex (?:回复|改动|正在处理|模型)|青鸟 · 会话菜单/.test(raw) ||
+    containsPairingLink(raw) ||
+    (/青鸟网页配对|连接青鸟网页版/.test(raw) && /(?:备用|一次性)配对码/.test(raw));
 }
 
 /**
@@ -42,7 +50,7 @@ function historyMessage(item: ApiMessageItem) {
  * layer.
  */
 function preExpandInteractive(item: ApiMessageItem): ApiMessageItem {
-  if (historyMessage(item)) return {...item,body:{content:'{}'}};
+  if (privateCard(item)) return {...item,body:{content:'{}'}};
   if (item.msg_type !== 'interactive') return item;
   const raw = item.body?.content;
   if (typeof raw !== 'string' || raw.length === 0) return item;
@@ -89,7 +97,7 @@ export async function fetchQuotedContext(
     return undefined;
   }
   const parent: (ApiMessageItem & { chat_id?: string }) | undefined = items[0];
-  if (!parent || !parent.message_id || historyMessage(parent)) return undefined;
+  if (!parent || !parent.message_id || privateCard(parent)) return undefined;
   if (expectedChat && (parent.message_id !== messageId || (parent.chat_id && parent.chat_id !== expectedChat) ||
       !parent.msg_type || (parent.msg_type === 'interactive' && !parent.body?.content))) return undefined;
 

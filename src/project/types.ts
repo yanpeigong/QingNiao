@@ -7,6 +7,8 @@ export interface Project {
   hostDisplayName?: string;
   /** Listed by the desktop but not yet approved for history or execution. */
   pending?: boolean;
+  /** Current Codex registration. A path can later name a different project. */
+  registryToken?: string;
   chatId?: string;
   /** Root Feishu message used as the single project-group workbench. */
   homeMessageId?: string;

@@ -55,7 +55,7 @@ const policy = {
 type Request = { id?: number; method: string; params: Record<string, unknown> };
 type Scenario = 'normal' | 'writer' | 'offline' | 'disconnect' | 'account' | 'location' | 'unsafe' |
   'wrongProfile' | 'autoReviewer' | 'noApprovals' | 'wrongThread' |
-  'historyIndex' | 'staleIndex' | 'changedAccount' | 'invalidCursor' |
+  'historyIndex' | 'staleIndex' | 'changedAccount' | 'invalidCursor' | 'models' | 'staleModels' |
   'dialogue' | 'foreign' | 'missing' | 'busy' | 'approval' | 'activeTurn' | 'workspace' | 'untrustedTools';
 
 // Exercise the real framing, response dispatch and stream handling. The only
@@ -106,7 +106,7 @@ class Wire extends EventEmitter {
       case 'initialize': return reply({ userAgent: 'fake-codex' });
       case 'account/read': return reply({
         userId: this.scenario === 'account' ||
-          (this.scenario==='changedAccount' && this.requests.some(m=>m.method==='thread/list')) ? 'someone-else' : 'u',
+          (this.scenario==='changedAccount' && this.requests.some(m=>m.method==='thread/list' || m.method==='model/list')) ? 'someone-else' : 'u',
         workspaceRouting: { chatgptAccountId: this.scenario === 'workspace' ? 'another' : 'a' },
         account: { type: 'chatgpt' },
       });
@@ -118,7 +118,12 @@ class Wire extends EventEmitter {
           ]}] : [],
         nextCursor: null,
       });
-      case 'model/list': return reply({ data: [], nextCursor: null });
+      case 'model/list':
+        if (this.scenario === 'staleModels') mocks.live = false;
+        return reply({ data: this.scenario === 'models' ? [{
+          model: 'remote-mini', displayName: 'Remote Mini', isDefault: true,
+          supportedReasoningEfforts: [{ reasoningEffort: 'low' }], defaultReasoningEffort: 'low',
+        }] : [], nextCursor: null });
       case 'mcpServerStatus/list': return reply({
         data: this.scenario === 'untrustedTools' ? [{ name: 'extra' }] : [], nextCursor: null,
       });
@@ -180,6 +185,10 @@ class Wire extends EventEmitter {
             });
             return;
           }
+          if (this.scenario === 'models') {
+            for (const [turnId, diff] of [['wrong', '-old'], [turn.id, '+current']])
+              this.send({ method: 'turn/diff/updated', params: { threadId, turnId, diff } });
+          }
           this.send({ method: 'item/agentMessage/delta', params: { threadId, turnId: turn.id, delta: 'answer' } });
           this.send({ method: 'turn/completed', params: { threadId, turn: { ...turn, status: 'completed' } } });
         });
@@ -221,6 +230,61 @@ afterEach(async () => {
 });
 
 describe('private remote project routing', () => {
+  it('exposes only this turn’s diff through the optional preview callback', async () => {
+    const { agent } = setup('models');
+    const onTurnDiff = vi.fn();
+    const events = await collect(agent.run({ cwd: route, prompt: 'test', onTurnDiff }));
+    expect(onTurnDiff).toHaveBeenCalledExactlyOnceWith('+current');
+    expect(JSON.stringify(events)).not.toContain('+current');
+  });
+
+  it('only lists models for the requested host and account without opening a writer', async () => {
+    const { agent, spawn, requests, targets } = setup('models');
+    await expect(agent.listModels!(second!.cwd)).rejects.toThrow();
+    expect(spawn).not.toHaveBeenCalled();
+    await expect(agent.listModels!(route)).resolves.toEqual([{
+      model: 'remote-mini', displayName: 'Remote Mini', isDefault: true,
+      efforts: ['low'], defaultEffort: 'low',
+    }]);
+    expect(targets).toEqual([[route, host, root]]);
+    expect(requests.map(request => request.method)).toEqual([
+      'initialize', 'initialized', 'account/read', 'mcpServerStatus/list',
+      'account/read', 'model/list', 'account/read',
+    ]);
+  });
+
+  it.each(['account', 'workspace', 'untrustedTools', 'changedAccount', 'staleModels'] as const)(
+    'discards remote models on %s', async scenario => {
+      const { agent, calls } = setup(scenario);
+      await expect(agent.listModels!(route)).rejects.toThrow();
+      expect(calls('model/list')).toHaveLength(['changedAccount', 'staleModels'].includes(scenario) ? 1 : 0);
+      expect(calls('thread/start')).toHaveLength(0);
+    },
+  );
+
+  it.each([existing, undefined])('sends choices only on a checked remote turn for %s', async sessionId => {
+    const { agent, calls, localRun } = setup('models');
+    const events = await collect(agent.run({
+      cwd: route, prompt: 'test', sessionId, model: 'remote-mini', effort: 'low',
+    }));
+    expect(events.at(-1)).toMatchObject({ type: 'done' });
+    expect(calls('model/list')).toHaveLength(1);
+    expect(calls('turn/start')).toEqual([expect.objectContaining({
+      ...policy, threadId: sessionId ?? created, model: 'remote-mini', effort: 'low',
+    })]);
+    expect(localRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { model: 'other' }, { model: 'remote-mini', effort: 'high' }, { effort: 'low' },
+  ])('rejects stale or invalid remote choices before creating a session for %j', async selection => {
+    const { agent, calls, localRun } = setup('models');
+    const events = await collect(agent.run({ cwd: route, prompt: 'test', ...selection }));
+    expect(events).toEqual([expect.objectContaining({ type: 'error' })]);
+    for (const method of ['thread/start', 'thread/resume', 'turn/start']) expect(calls(method)).toHaveLength(0);
+    expect(localRun).not.toHaveBeenCalled();
+  });
+
   it('keeps local execution separate and refuses stale, arbitrary and cross-host routes', async () => {
     const { agent, local, spawn } = setup();
     expect(agentForRoute(local, PROJECT_ROOTS[0]!)).toBe(local);

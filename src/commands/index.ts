@@ -1,8 +1,12 @@
 import { historyFor } from '../session/history';
-import { chatPanel } from '../card/chat-panel';
+import { dmTurns, handleDmReply } from '../card/dm-progress';
+import { openDmMenu, takeDmAction } from './dm-menu';
+import { handleDmModel } from './dm-model';
+import { chatPanel, matchingSessionIndices, sessionPage, sessionQueryLimit } from '../card/chat-panel';
 import { grantProject } from '../project/access';
 import { projectPanel } from '../card/project-panel';
 import { agentForRoute } from '../agent/codex/for-route';
+import { desktopMessages } from '../agent/codex/desktop-queue';
 import { beginLiveView, stopLiveView } from '../project/live-view';
 import { HOSTS, ROUTES, hostForRoute, keyForRoute, requireRoute, refreshRemoteProjects, routeToken, routeForToken } from '../project/routes';
 import { showRemoteProject } from '../project/remote-view';
@@ -322,6 +326,9 @@ async function showLiveMenu(ctx:CommandContext, render:(fresh:boolean)=>Promise<
 interface PanelState {
   groups?:boolean;
   list?:ChatList;
+  // Highlight only. This is not a session binding or permission to send.
+  selectedId?: string;
+  version?: symbol;
   host:string;
   token?:string;
   rev:string;
@@ -352,7 +359,8 @@ async function afterCardAck(ctx:CommandContext) {
 interface ChatList {
   items: SessionSummary[];
   historyOnly: boolean;
-  page: number;
+  page?: number;
+  filter?: string;
 }
 
 async function chatIndex(ctx: CommandContext, project: Project, preview = false) {
@@ -376,19 +384,27 @@ function panelAgent(ctx: CommandContext, project: Project, current: () => boolea
   return { ...ctx, agent, panelSource: true, remote: { token: routeToken(cwd), current } };
 }
 
+// First contact is a picker, never an implicit grant or a delayed prompt.
+export async function offerDmProjects(ctx: CommandContext) {
+  if (ctx.workspaces.cwdFor(ctx.scope) || !isDm(ctx) || ctx.msg.chatType !== 'p2p') return;
+  await showChat(ctx, { note: '这条消息还没发给 Codex。选好项目和会话后，请重新发送。' });
+}
+
 async function showChat(ctx: CommandContext, options: {
-  edit?: boolean; cwd?: string; list?: ChatList; note?: string;
+  edit?: boolean; replaceMenu?: boolean; cwd?: string; list?: ChatList; note?: string;
+  selectedId?: string; filter?: string; page?: number;
 } = {}) {
   const owner = requireOwner(ctx.controls.cfg);
   if (!isDm(ctx) || ctx.scope !== ctx.msg.chatId || ctx.msg.threadId || ctx.msg.senderId !== owner) return;
   const desk = historyFor(ctx.channel);
   const existing = !options.edit && !ctx.fromCardAction ? desk.readerId(ctx.scope) : undefined;
-  if (!options.edit && !ctx.fromCardAction && ctx.workspaces.cwdFor(ctx.scope)) {
+  const active = ctx.workspaces.cwdFor(ctx.scope);
+  const selectedId = options.selectedId ?? (active ? ctx.sessions.resumeFor(ctx.scope, active) : undefined);
+  if (((!options.edit && !ctx.fromCardAction) || options.replaceMenu) && active) {
     if (ctx.activeRuns.has(ctx.scope) || (ctx.pending && !ctx.pending.idle(ctx.scope)))
       return reply(ctx, '请等待本轮结束后再切换会话。');
-    const path = ctx.workspaces.cwdFor(ctx.scope)!;
     clearPrivateSession(ctx);
-    ctx.workspaces.browse(ctx.scope, path);
+    ctx.workspaces.browse(ctx.scope, active);
   }
   const view = beginLiveView(ctx.channel);
   const index = panelIndex(ctx);
@@ -398,21 +414,22 @@ async function showChat(ctx: CommandContext, options: {
   const current = () => view.current() && version === ctx.workspaces.selectionVersion(ctx.scope) &&
     selectedHost(ctx) === host && isDm(ctx) && ctx.msg.senderId === requireOwner(ctx.controls.cfg) &&
     (!cwd || ctx.workspaces.cwdFor(ctx.scope) === cwd);
-  let id = options.edit ? ctx.msg.messageId : (existing ?? '');
+  let id = options.edit || options.replaceMenu ? ctx.msg.messageId : (existing ?? '');
   const data = async () => {
     const fresh = refreshRemoteProjects();
     const projects = await availableProjects(ctx);
     const selected = cwd && projects.find(p => p.cwd === cwd && (p.hostId ?? 'local') === host);
     const token = selected ? routeToken(selected.cwd) : undefined;
-    return { host: HOSTS.includes(host) ? host : 'local', hosts: HOSTS, projects, token, fresh,
+    return { host: HOSTS.includes(host) ? host : 'local', hosts: HOSTS, projects, token, fresh, active,
       pending: selected ? selected.pending : undefined, groups: {}, note: options.note };
   };
   let input = await data();
   if (!current()) return;
   const render = async (list?: ChatList, flags: {loading?: boolean; unavailable?: boolean} = {}) => {
     if (!current()) return;
+    if (list && host !== 'local' && !input.fresh) list = { ...list, historyOnly: true };
     const { rev, card, grantable } = chatPanel({ ...input, ...flags, sessions: list?.items,
-      historyOnly: list?.historyOnly, page: list?.page, selectedId: cwd ? ctx.sessions.resumeFor(ctx.scope, cwd) : undefined });
+      historyOnly: list?.historyOnly, page: list?.page, filter: list?.filter, selectedId });
     if (id) {
       await afterCardAck(ctx);
       if (!current()) return;
@@ -426,20 +443,28 @@ async function showChat(ctx: CommandContext, options: {
     }
     if (!current()) return;
     if (index.size >= 32 && !index.has(id)) index.delete(index.keys().next().value!);
-    index.set(id, { rev, host: input.host, token: input.token, list,
+    index.set(id, { rev, host: input.host, token: input.token, list, selectedId, version,
       grant: grantable ? { owner, scope: ctx.scope, version, current: view.current } : undefined });
-    if (list && cwd) picker(ctx).sessions = { cwd, items: list.items, historyOnly: list.historyOnly };
+    if (list && cwd) {
+      const { items, filter, historyOnly } = list;
+      picker(ctx).sessions = { cwd, historyOnly, filter,
+        items: filter ? matchingSessionIndices(items, filter).map(i => items[i]!) : items };
+    }
   };
-  // Keep the two selectors live even while browsing a project. Never reuse
-  // a list of sessions after its identity or authorization has changed.
+  // Keep watching the catalog even when the host picker is folded. Never
+  // reuse a list after its identity or authorization has changed.
   const display = async (list?: ChatList, unavailable = false) => {
     await render(list, { unavailable });
     let key = JSON.stringify(input);
+    // A registry refresh can hide the old selection before the picker polls.
+    // Only this still-visible picker may fall back to the project list.
+    const removed = () => !!(cwd && input.token && id && view.current() && selectedHost(ctx) === host &&
+      !ctx.workspaces.cwdFor(ctx.scope) && routeForToken(input.token) !== cwd);
     view.watch(async () => {
-      if (!current()) return;
+      if (!current() && !removed()) return;
       const next = await data();
       const nextKey = JSON.stringify(next);
-      if (!current() || nextKey === key) return;
+      if ((!current() && !removed()) || nextKey === key) return;
       if (cwd && (next.token !== input.token || next.pending !== input.pending)) {
         await showChat({ ...ctx, msg: { ...ctx.msg, messageId: id } },
           { edit: true, note: '项目已变化，请重新选择。' });
@@ -463,7 +488,7 @@ async function showChat(ctx: CommandContext, options: {
     if (!current()) return;
     if (!project || project.cwd !== cwd || routeForToken(input.token) !== cwd) throw Error('项目已失效');
     const scoped = panelAgent(ctx, project, current);
-    list = { ...await chatIndex(scoped, project), page: 0 };
+    list = { ...await chatIndex(scoped, project), page: options.page, filter: options.filter };
   } catch {
     if (current()) await display(undefined, true);
     return;
@@ -480,18 +505,23 @@ async function chatAction(ctx: CommandContext, args: string, state?: PanelState)
     const version = workspaces.selectionVersion(scope);
     if (!await historyFor(ctx.channel).releaseCard(scope, ctx.msg.messageId, args.split(' ')[1]!)) return;
     if (version !== workspaces.selectionVersion(scope) || ctx.activeRuns.has(scope)) return;
+    const selectedId = cwd ? ctx.sessions.resumeFor(scope, cwd) : undefined;
     if (cwd) {
       clearPrivateSession(ctx);
       workspaces.browse(scope, cwd);
     }
-    return showChat(ctx, { edit: true, cwd });
+    return showChat(ctx, { edit: true, cwd, selectedId });
   }
   // Ignore a duplicate picker tap after that message has become a reader.
   if (historyFor(ctx.channel).hasCard(scope, ctx.msg.messageId)) return;
   const refresh = (note: string) => showChat(ctx, { edit: true, note });
-  const match = /^(host|project|page|retry|chat|create|grant) ([a-f0-9]{10}):([A-Za-z0-9._-]+)$/.exec(args);
-  if (!match) return refresh('请选择项目。');
-  const cmd = match[1]!, revision = match[2]!, arg = match[3]!;
+  const match = /^(host|project|projects|page|retry|chat|create|grant|search|clear) ([a-f0-9]{10})(?::([A-Za-z0-9._-]+))?$/.exec(args);
+  if (!match || (!match[3] && match[1] !== 'search')) return refresh('请选择项目。');
+  const cmd = match[1]!, revision = match[2]!, arg = match[3] ?? '';
+  // A delayed form submit must not replace the new panel, including after
+  // switching away from a project and back to the same directory.
+  if ((cmd === 'search' || cmd === 'clear') && (!state?.list || state.rev !== revision ||
+      state.version !== workspaces.selectionVersion(scope))) return;
   if (cmd === 'grant') {
     // Selectors can be recovered after a restart. An authorization needs a
     // specific live prompt in the owner's DM, and can only be consumed once.
@@ -524,25 +554,42 @@ async function chatAction(ctx: CommandContext, args: string, state?: PanelState)
     const next = path ? hostForRoute(path) : arg;
     if (!HOSTS.includes(next) || (cmd === 'project' && (!path || (state && state.host !== next))))
       return refresh('项目已变化，请重新选择。');
+    const selectedId = path && path === cwd ? ctx.sessions.resumeFor(scope, cwd) ?? state?.selectedId : undefined;
     clearPrivateSession(ctx);
     picker(ctx).projects = undefined;
     workspaces.selectHost(scope, next);
     if (path) workspaces.browse(scope, path);
-    return showChat(ctx, { edit: true, cwd: path });
+    return showChat(ctx, { edit: true, cwd: path, selectedId });
   }
   if (!state?.token || !cwd || host !== state.host || routeForToken(state.token) !== cwd)
     return refresh('请重新选择项目。');
-  if (cmd === 'retry' && state.token === arg) return showChat(ctx, { edit: true, cwd });
+  const selectedId = state.selectedId;
+  if (cmd === 'projects' && state.token === arg) {
+    clearPrivateSession(ctx);
+    workspaces.browse(scope, cwd);
+    return showChat(ctx, { edit: true, selectedId });
+  }
   const list = state.list;
+  if (cmd === 'retry' && state.token === arg)
+    return showChat(ctx, { edit: true, cwd, selectedId, filter: list?.filter, page: list?.page });
   if (!list) return refresh('会话列表已更新，请重新选择。');
+  if (cmd === 'search') {
+    const input = ctx.formValue?.session_query;
+    if (arg || typeof input !== 'string' || input.length > 2 * sessionQueryLimit ||
+        Array.from(input).length > sessionQueryLimit) return;
+    const filter = input.trim();
+    return showChat(ctx, { edit: true, cwd, selectedId, list: { ...list, filter, page: filter ? 0 : undefined } });
+  }
+  if (cmd === 'clear' && state.token === arg && list.filter)
+    return showChat(ctx, { edit: true, cwd, selectedId, list: { ...list, filter: undefined, page: undefined } });
   const pos = /^\d+$/.test(arg) ? Number(arg) : NaN;
+  const { pages, visible } = sessionPage(list.items, list.filter, selectedId, list.page);
   if (cmd === 'page') {
-    if (!Number.isSafeInteger(pos) || pos < 0 || pos * pageSize >= list.items.length) return;
-    return showChat(ctx, { edit: true, cwd, list: { ...list, page: pos } });
+    if (!Number.isSafeInteger(pos) || pos < 0 || pos >= pages) return;
+    return showChat(ctx, { edit: true, cwd, selectedId, list: { ...list, page: pos } });
   }
   const creating = cmd === 'create' && arg === state.token && !list.historyOnly;
-  const item = cmd === 'chat' && Number.isSafeInteger(pos) && Math.floor(pos / pageSize) === list.page
-    ? list.items[pos] : undefined;
+  const item = cmd === 'chat' && visible.includes(pos) ? list.items[pos] : undefined;
   if (!creating && (!item || item.cwd !== cwd || item.status === 'archived')) return;
   if (ctx.activeRuns.has(scope)) return;
   // Suspend delivery before waiting on a remote host. A new selection, even
@@ -929,7 +976,8 @@ async function privateGroup(ctx: CommandContext, project: Project): Promise<void
   let step = 'create';
   try {
     const registered = store.projectFor(project.projectKey);
-    if (registered && (registered.cwd !== project.cwd || (registered.hostId ?? 'local') !== (project.hostId ?? 'local')))
+    if (registered && (registered.cwd !== project.cwd || registered.registryToken !== project.registryToken ||
+        (registered.hostId ?? 'local') !== (project.hostId ?? 'local')))
       throw new Error('项目绑定的主机或路径已改变');
     const existing = registered?.chatId;
     const host = hostForRoute(project.cwd);
@@ -939,13 +987,15 @@ async function privateGroup(ctx: CommandContext, project: Project): Promise<void
     })).chatId;
     step = 'verify';
     await assertPrivateGroup(ctx.channel, chatId, owner);
+    if (project.registryToken && (!refreshRemoteProjects() || routeForToken(project.registryToken) !== project.cwd))
+      throw new Error('项目登记已改变，请刷新项目列表。');
     if (!existing) {
       store.registerProjects?.([project]);
       await store.bindProject(project.projectKey, chatId);
       await store.flush();
     }
     const bound = store.projectFor(project.projectKey);
-    if (!bound || bound.chatId !== chatId || bound.cwd !== project.cwd ||
+    if (!bound || bound.chatId !== chatId || bound.cwd !== project.cwd || bound.registryToken !== project.registryToken ||
         (bound.hostId ?? 'local') !== host || store.findProjectByChat(chatId)?.projectKey !== project.projectKey)
       throw new Error('项目群绑定不匹配');
     step = 'workbench';
@@ -1299,7 +1349,9 @@ async function dispatchPrivate(cmd: string, args: string, ctx: CommandContext): 
   try {
     if (cmd === 'panel' && dm) return await panelAction(ctx,args);
     if (cmd === 'help') return reply(ctx, dm
-      ? '发「项目」，选主机和项目。新项目请先核对主机和目录，点「授权此项目」。点会话标题查看历史，在卡片内输入并点「发送」。点「新会话」从头开始。\n发「会话」切换，发「历史」重看记录。用 /sessions 关键词 搜索会话。\n/status 查看进度 · /stop 停止任务 · /history stop 暂停同步\n需要独立的项目群时发「项目群」。'
+      ? '发「项目」，选主机和项目。' + (ctx.controls.cfg.preferences?.autoAuthorizeCodexProjects === true
+        ? '项目自动跟随 Codex，敏感操作仍需审批。' : '新项目请先核对主机和目录，点「授权此项目」。') +
+        '点会话标题或「新会话」，在飞书底部直接输入。\n运行时直接发文字补充要求，发「停止」结束任务。\n发「菜单」切换项目、会话和模型，发「历史」重看记录，或用 /sessions 关键词 搜索。\n已启用网页版时，发「网页」配对，发「退出网页」断开。\n/status 查看进度 · /stop 停止任务 · /history stop 暂停同步\n需要独立的项目群时发「项目群」。'
       : '在工作话题里发「历史」查看对话并同步，/history stop 暂停同步。\n发「工作台」打开项目菜单，发「会话」选择已有会话，发「新建话题」开始新任务。在对应话题内回复需求。\n/status 查看状态 · /tasks 任务 · /stop 停止 · /sync 刷新\n切换项目请私聊机器人。');
     if (dm && (cmd === 'projects' || cmd === 'welcome')) return await privateProjects(ctx, args);
     if (dm && cmd === 'sessions' && !args && !ctx.fromCardAction && ['会话','切换会话','查看会话'].includes(ctx.msg.content.trim()))
@@ -1319,17 +1371,52 @@ async function dispatchPrivate(cmd: string, args: string, ctx: CommandContext): 
       return reply(ctx,'已停止当前会话的自动同步。');
     }
     if (dm && selectedHost(ctx) !== 'local') refreshRemoteProjects();
+    if (dm && cmd === 'model' && (!ctx.fromCardAction || args.startsWith('select ')))
+      return await handleDmModel(ctx, args);
     const project = await currentProject(ctx);
     if (!project) {
+      if (dm && cmd === 'dm') return reply(ctx, '这条回复已失效，请发送「项目」重新选择。');
       if (dm) return await privateProjects(ctx);
       return reply(ctx, '项目绑定已失效，请在私聊中重新选择项目。');
     }
     if (!dm && (cmd === 'projects' || cmd === 'welcome'))
       return await sendCommandCard(ctx, projectWelcomeCard(project));
     const remote = hostForRoute(project.cwd) !== 'local';
+    if (dm && cmd === 'menu' && !args && !ctx.fromCardAction) {
+      if (ctx.workspaces.isBrowsing(ctx.scope) || (remote && !ctx.workspaces.remoteEnabled(ctx.scope, project.cwd)))
+        return showChat(ctx, { cwd: project.cwd });
+      return await openDmMenu(ctx, project);
+    }
+    if (dm && cmd === 'dm' && ctx.fromCardAction && !ctx.msg.threadId) {
+      // Keep completed answers intact. Only the disposable menu can be
+      // replaced by the next picker, task list or history reader.
+      const menu = args.startsWith('menu ');
+      const action = menu ? takeDmAction(ctx, project, args.slice(5)) ?? 'expired'
+        : args.startsWith('reply ') ? await handleDmReply(ctx, args.slice(6)) : 'expired';
+      if (!action) return;
+      if (action === 'expired') return reply(ctx, '这条回复已更新或过期，请发送「菜单」或「历史」。');
+      if (action === 'more') return await openDmMenu(ctx, project);
+      if (action === 'projects' || action === 'sessions') {
+        const target = action === 'sessions' ? project.cwd : undefined;
+        return await showChat({ ...ctx, fromCardAction: menu }, { cwd: target, replaceMenu: menu });
+      }
+      ctx = { ...ctx, cardRoute: routeToken(project.cwd) };
+      if (action === 'model') return await handleDmModel(ctx, '', true);
+      if (action === 'new' && (ctx.activeRuns.has(ctx.scope) || (ctx.pending && !ctx.pending.idle(ctx.scope))))
+        return reply(ctx, '请等待当前任务完成，或发送「停止」。');
+      // Reuse the same checked local/SSH commands as the project picker.
+      ctx = { ...ctx, panelSource: menu && action !== 'tasks', fromCardAction: menu };
+      cmd = action;
+      args = '';
+      if (remote && menu && action === 'new') {
+        cmd = 'remote';
+        args = 'action ' + routeToken(project.cwd) + ' new';
+      }
+    }
     if (cmd==='history' && args.startsWith('nav ')) {
       const result=await historyFor(ctx.channel).navigate(ctx,project,args);
       if(result==='done') return;
+      if(result==='more') return await openDmMenu(ctx, project);
       if(result==='expired') return reply(ctx,'这张历史卡已更新或失效。请使用最新卡片，或在原会话中发送「历史」。');
       // A preview never selects a project. Explicit resume uses exactly the
       // same account, host, directory and active-writer checks as the picker.
@@ -1494,6 +1581,9 @@ export async function tryHandleCommand(ctx: CommandContext): Promise<boolean> {
       aliases['切换项目'] = '/projects';
       aliases['切换会话'] = '/sessions';
       aliases['打开项目'] = '/projects';
+      aliases['新会话'] = '/new';
+      aliases['菜单'] = aliases['更多'] = '/menu';
+      aliases['模型'] = aliases['切换模型'] = aliases['推理强度'] = '/model';
     }
     aliases['历史'] = '/history';
     aliases['对话历史'] = '/history';
@@ -1650,6 +1740,7 @@ async function handleNew(args: string, ctx: CommandContext): Promise<void> {
     return handleNewChat(rawName, ctx);
   }
 
+  if (ctx.activeRuns.desktopRunning(ctx.scope)) return reply(ctx, desktopMessages.stop);
   const wasRunning = ctx.activeRuns.interrupt(ctx.scope);
   ctx.sessions.clear(ctx.scope);
   await reply(ctx, wasRunning ? '已中断当前任务并开始新会话。' : '已开始新会话。');
@@ -1859,9 +1950,14 @@ async function handleTask(args: string, ctx: CommandContext): Promise<void> {
     return;
   }
   if (action === 'stop') {
+    if (ctx.activeRuns.desktopRunning(target.scope)) return reply(ctx, desktopMessages.stop);
     const stopped = ctx.activeRuns.interrupt(target.scope);
     const remote = target.cwd.startsWith('ssh://');
     if (stopped && !remote) ctx.taskStore.finish(target.taskId, 'cancelled', { summary: '已从飞书停止任务。' });
+    // The stream owns the final edit, including any partial answer. A
+    // delayed command acknowledgement must never overwrite that edit.
+    const turn = dmTurns.get(ctx.channel);
+    if (stopped && turn?.taskId === target.taskId && turn.progress?.owns(ctx.msg.messageId)) return;
     await commandFeedback(
       ctx,
       stopped ? '停止请求已发送' : '任务当前不在执行中',
@@ -2351,6 +2447,7 @@ function reconcileTaskFromSession(
 const remoteStopMessage = '已请求中断当前服务器任务。如果连接中断，请在服务器上的 Codex 核对任务状态。';
 
 async function handleStop(_args: string, ctx: CommandContext): Promise<void> {
+  if (ctx.activeRuns.desktopRunning(ctx.scope)) return reply(ctx, desktopMessages.stop);
   const cancelled = ctx.pending?.cancel(ctx.scope).length ?? 0;
   const ok = ctx.activeRuns.interrupt(ctx.scope);
   if (cancelled && !ok) return reply(ctx,'已取消尚未开始的任务。');

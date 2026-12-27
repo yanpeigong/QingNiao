@@ -76,7 +76,8 @@ export function renderOmpUiRequestCard(request: AgentUiRequest, scope?: string):
     // including markdown punctuation, links and Feishu mention syntax.
     elements.push(plainText(request.message));
     const labels: Record<string, { text: string; type: 'primary' | 'default' | 'danger' }> = {
-      accept: { text: request.approvalScope === 'turn' ? '允许本轮' : '仅本次允许', type: 'primary' },
+      accept: { text: request.approvalScope === 'desktop' ? '交给 Mac 继续'
+        : request.approvalScope === 'turn' ? '允许本轮' : '仅本次允许', type: 'primary' },
       acceptForSession: { text: '本会话允许', type: 'default' },
       decline: { text: '拒绝', type: 'danger' },
       cancel: { text: '取消任务', type: 'default' },
@@ -285,6 +286,8 @@ function introText(request: AgentUiRequest): string {
     case 'form':
       return `助手需要你一次回答 ${request.questions.length} 个问题。`;
     case 'approval':
+      if (request.approvalScope === 'desktop')
+        return '只发送下方这一条。使用 Mac 原会话的模型和权限，审批和停止都在 Mac 上处理。若已开启完全访问，操作可能无需再次确认。';
       return request.approvalScope === 'turn'
         ? '请核对权限范围。允许后，权限持续到本轮任务结束。'
         : '请核对下方操作。批准的命令可能在沙箱外执行。';

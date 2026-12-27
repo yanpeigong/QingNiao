@@ -1,6 +1,7 @@
 import {expect,describe,vi,it} from 'vitest';
 import type {LarkChannel} from '@larksuiteoapi/node-sdk';
 import {PrivateChannel, resolveProjectThread} from './private-channel';
+import * as access from './project/access';
 import {remoteProjects} from './project/routes';
 import type {Project} from './project/types';
 const {refresh} = vi.hoisted(()=>({refresh:vi.fn(()=>true)}));
@@ -65,6 +66,36 @@ describe('private owner and project checks',()=>{
 });
 
 describe('project-group route and carrier verification',()=>{
+ it.each(['local', 'studio'])('checks %s group identity before the next scheduled desktop sync', async host => {
+   const root = '/work/demo';
+   const cwd = host === 'local' ? root : 'ssh://' + host + root;
+   const project: Project = {
+     cwd, hostId:host, projectKey:host+'::'+root, name:'Demo', chatId:'oc_g', registryToken:'original',
+   };
+   const {guard,io} = make(project);
+   let token = 'original';
+   const require = vi.fn((dir:string, expected?:string) => {
+     if (dir !== cwd || expected !== token) throw new Error('changed');
+     return {cwd, host, root};
+   });
+   const live = vi.spyOn(access, 'liveAccess').mockReturnValue({autoAuthorize:true, require} as unknown as access.ProjectAccess);
+   try {
+     expect(await guard.card(owner, 'oc_g', 'om_home')).toBe(true);
+     expect(require).toHaveBeenCalledWith(cwd, token);
+     token = 'replacement';
+     expect(await guard.card(owner, 'oc_g', 'om_home')).toBe(false);
+     await expect(guard.channel.send('oc_g',{markdown:'private'})).rejects.toThrow();
+     expect(io.send).not.toHaveBeenCalled();
+     delete project.registryToken;
+     expect(await guard.card(owner, 'oc_g', 'om_home')).toBe(false);
+     project.registryToken = token;
+     io.rawClient.im.v1.chat.get.mockImplementationOnce(async () => {
+       project.registryToken = token = 'changed during membership check';
+       return {code:0, data:group};
+     });
+     expect(await guard.card(owner, 'oc_g', 'om_home')).toBe(false);
+   } finally { live.mockRestore(); }
+ });
  it('checks remote host, path, live registry and privacy at every read and write',async()=>{
    const first=remoteProjects()[0]!;
    const project={...first,chatId:'oc_g',homeMessageId:'om_home'};

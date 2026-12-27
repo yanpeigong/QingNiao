@@ -82,7 +82,7 @@ function fixture(project = local, group = false) {
       threadId: group ? 'omt_menu' : undefined },
     projectBindings: bindings,
     workspaces: { cwdFor: () => state.selected.cwd, selectedHost: () => state.selected.hostId },
-    sessions: { resumeFor: () => state.session },
+    sessions: { resumeFor: () => state.session || undefined },
   } as unknown as CommandContext;
   const click = {
     ...ctx, scope: topic ? chat + ':' + topic.topicId : chat, fromCardAction: true,
@@ -114,6 +114,83 @@ function fixture(project = local, group = false) {
 }
 
 describe('HistoryDesk', () => {
+  it('opens more only from a current writable DM or draft, without opening or reading another thread', async () => {
+    const f = fixture();
+    expect(await f.desk.open(f.ctx, f.target)).toBe(true);
+    const more = f.arg('more');
+    expect(await f.tap('more')).toBe('more');
+    for (const change of [{ messageId: 'om_copy' }, { senderId: 'ou_other' }, { threadId: 'omt_foreign' }]) {
+      const copy = { ...f.click, msg: { ...f.click.msg, ...change } };
+      expect(await f.desk.navigate(copy, local, more)).toBe('expired');
+    }
+    expect(f.readHistory).toHaveBeenCalledTimes(1);
+    expect(f.updateCard).not.toHaveBeenCalled();
+    await f.tap('older');
+    expect(await f.desk.navigate(f.click, local, more)).toBe('expired');
+    expect(await f.desk.navigate(f.click, local, f.arg('refresh').replace('refresh', 'more'))).toBe('expired');
+    f.state.session = '';
+    const draft = { ...f.target, session: '', draft: true };
+    expect(await f.desk.open({ ...f.click, panelSource: true }, draft)).toBe(true);
+    expect(await f.tap('more')).toBe('more');
+    expect(f.readHistory).toHaveBeenCalledTimes(2);
+    expect(await f.desk.navigate(f.click, local, more)).toBe('expired');
+    f.state.session = 'other';
+    expect(await f.tap('more')).toBe('expired');
+  });
+
+  it('rejects forged settings actions on group, preview, archive and history-only cards', async () => {
+    for (const mode of ['group', 'preview', 'archived', 'historyOnly']) {
+      const f = fixture(local, mode === 'group');
+      if (mode === 'archived') f.state.latest.status = 'archived';
+      expect(await f.desk.open(f.ctx, { ...f.target, [mode]: true })).toBe(true);
+      expect(f.actions().join(' ')).not.toContain(' more');
+      expect(await f.desk.navigate(f.click, local, f.arg('refresh').replace('refresh', 'more'))).toBe('expired');
+    }
+  });
+
+  it('rechecks remote authorization before returning a settings action', async () => {
+    const f = fixture(remote);
+    const enabled = vi.fn(() => true);
+    f.ctx.workspaces.remoteEnabled = enabled;
+    expect(await f.desk.open(f.ctx, f.target)).toBe(true);
+    expect(await f.tap('more')).toBe('more');
+    enabled.mockReturnValue(false);
+    expect(await f.tap('more')).toBe('expired');
+    expect(f.readHistory).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains the folded controls on a failed edit and rotates them together on a successful refresh', async () => {
+    const f = fixture();
+    const controls = () => {
+      const { elements } = JSON.parse(f.card()).body;
+      const form = elements.find((e: any) => e.tag === 'form');
+      const panel = elements.find((e: any) => e.tag === 'collapsible_panel');
+      const submit = form.elements[0].elements.find((e: any) => e.form_action_type === 'submit');
+      const revision = submit.name.slice('send_'.length);
+      expect(form.elements[0]).toMatchObject({ tag: 'collapsible_panel', expanded: false });
+      expect(panel.expanded).toBe(false);
+      expect(JSON.stringify(panel)).toContain(revision + ' refresh');
+      expect(f.arg('more')).toBe('nav ' + revision + ' more');
+      return revision;
+    };
+    expect(await f.desk.open({ ...f.click, panelSource: true }, f.target)).toBe(true);
+    const first = controls();
+    const more = f.arg('more');
+    f.state.latest = page(local, 'new answer');
+    f.updateCard.mockRejectedValueOnce(Error('offline'));
+    expect(await f.tap('refresh')).toBe('expired');
+    expect(controls()).toBe(first);
+    expect(f.card()).not.toContain('new answer');
+    expect(await f.tap('more')).toBe('more');
+    expect(await f.tap('refresh')).toBe('done');
+    expect(controls()).not.toBe(first);
+    expect(f.card()).toContain('new answer');
+    expect(await f.desk.navigate(f.click, local, more)).toBe('expired');
+    expect(f.desk.claim(f.chat, owner, 'om_history', first, 'stale', 0)).toBeUndefined();
+    expect(f.updateCard.mock.calls.every(([id]) => id === 'om_history')).toBe(true);
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
   it('rejects untrusted DM opens, copied buttons, typed commands and stale revisions', async () => {
     const f = fixture();
     for (const change of [{ senderId: 'ou_other' }, { threadId: 'omt_foreign' }]) {
@@ -153,6 +230,41 @@ describe('HistoryDesk', () => {
     expect(f.readHistory).toHaveBeenCalledTimes(2);
     await f.tap('newer');
     expect(f.card()).toContain('recent');
+    expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('reveals cached DM turns before paging, restores the chosen view on back, and folds on latest', async () => {
+    const f = fixture();
+    f.state.latest.turns = Array.from({ length: 10 }, (_, index) =>
+      page(local, 'reply-' + index + 'x'.repeat(240)).turns[0]!);
+    await f.desk.open(f.ctx, f.target);
+    expect(f.card()).toContain('reply-8');
+    expect(f.card()).not.toContain('reply-7');
+    const all = f.arg('all');
+    expect(await f.desk.navigate(f.click, local, all.replace(' all', ' older'))).toBe('expired');
+    expect(await f.desk.navigate(f.click, local, all.replace(' all', ' expand 1 0'))).toBe('expired');
+    f.updateCard.mockRejectedValueOnce(Error('offline'));
+    expect(await f.tap('all')).toBe('expired');
+    expect(await f.tap('all')).toBe('done');
+    expect(f.card()).toContain('reply-0');
+    expect(await f.desk.navigate(f.click, local, all)).toBe('expired');
+    expect(await f.tap('collapse')).toBe('done');
+    expect(f.card()).not.toContain('reply-7');
+    await f.tap('all');
+    await f.tap('expand 1 0');
+    expect(f.card()).toContain('reply-1');
+    expect(f.card()).not.toContain('reply-9');
+    expect(f.readHistory).toHaveBeenCalledTimes(1);
+    await f.tap('back');
+    expect(f.card()).toContain('reply-0');
+    await f.tap('older');
+    expect(f.card()).toContain('earlier');
+    await f.tap('newer');
+    expect(f.card()).toContain('reply-0');
+    await f.tap('older');
+    await f.tap('latest');
+    expect(f.card()).toContain('reply-9');
+    expect(f.card()).not.toContain('reply-7');
     expect(f.send).toHaveBeenCalledTimes(1);
   });
 

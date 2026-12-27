@@ -41,12 +41,17 @@ export class ActiveRuns {
     return this.handles.has(chatId);
   }
 
+  desktopRunning(chatId: string): boolean {
+    return this.handles.get(chatId)?.run.desktopRunning === true;
+  }
+
   /**
    * Interrupt the current run for this chat, if any. Returns true if an
    * interrupt was issued. Fires stop() fire-and-forget — the old run's
    * generator exits on its own as the subprocess dies.
    */
   interrupt(chatId: string): boolean {
+    if (this.desktopRunning(chatId)) return false;
     const start = this.starts.get(chatId);
     this.starts.delete(chatId);
     start?.abort();

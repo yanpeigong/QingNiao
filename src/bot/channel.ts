@@ -1,7 +1,10 @@
+import { MobileDesk } from '../mobile/desk';
+import { MobileError } from '../mobile/server';
 import { historyFor, type CardTurn } from '../session/history';
 import { stopLiveView } from '../project/live-view';
 import { keyForRoute, refreshRemoteProjects, remoteInfo } from '../project/routes';
 import { agentForRoute } from '../agent/codex/for-route';
+import { desktopMessages, desktopNotice } from '../agent/codex/desktop-queue';
 import { PrivateChannel, canStartTopic, checkRecipient, matchesPrivateProject, projectTopic, resolveProjectThread } from '../private-channel';
 import type {
   LarkChannel,
@@ -11,6 +14,8 @@ import type {
 import { Domain, LoggerLevel, createLarkChannel, internalCache } from '@larksuiteoapi/node-sdk';
 import type { AgentAdapter, AgentUiRequest } from '../agent/types';
 import { handleCardAction, setUiTarget } from '../card/dispatcher';
+import { DmProgress, dmTurns } from '../card/dm-progress';
+import { dmModelFor, validateDmModel } from '../commands/dm-model';
 import { sendManagedCard, updateManagedCard } from '../card/managed';
 import { renderOmpUiRequestCard, renderOmpUiResultCard } from '../card/omp-ui';
 import { renderCard } from '../card/run-renderer';
@@ -21,6 +26,7 @@ import {
 } from '../card/reliable-progress';
 import {
   finalizeIfRunning,
+  visibleReply,
   initialState,
   markIdleTimeout,
   markInterrupted,
@@ -29,7 +35,7 @@ import {
 } from '../card/run-state';
 import { renderText } from '../card/text-renderer';
 import { welcomeCard } from '../card/templates';
-import { tryHandleCommand, type Controls } from '../commands';
+import { offerDmProjects, tryHandleCommand, type Controls } from '../commands';
 import type { AppConfig } from '../config/schema';
 import {
   getAgentStopGraceMs,
@@ -64,7 +70,7 @@ import { startKeepalive } from './keepalive';
 import { configureNetwork } from './network-config';
 import { PendingQueue } from './pending-queue';
 import { ProcessPool } from './process-pool';
-import { fetchQuotedContext, renderQuotedBlock, type QuotedContext } from './quote';
+import { containsPairingLink, fetchQuotedContext, renderQuotedBlock, type QuotedContext } from './quote';
 import { removeReaction } from './reaction';
 import { isThreadScoped } from './scope';
 import { SessionSyncManager } from '../session/sync';
@@ -85,7 +91,8 @@ function navigationKey(key: string): boolean {
   const payload = /^card:[^:]+:[^:]+:[^|]*\|[^|]*\|[^|]*\|(.*)$/.exec(key)?.[1];
   if (!payload) return /^card:[^:]+:[^:]+:select_static\|panel_(host|project)\|/.test(key);
   const cmd = /"cmd":"([a-z.]+)"/.exec(payload)?.[1] ?? '';
-  return /^(history\.(nav|current)|panel\.(host|project|home|back|refresh|work|preview|chat|create|page|switch|retry|sessions|manage|picker)|projects(\.(host|page|refresh))?|project\.(sessions|status|open|use|work)|sessions(\.(search|page|refresh))?|session\.(detail|open)|archived(\.(page|detail))?|tasks|task\.detail|help|status|welcome|new|sync|remote\.page)$/.test(cmd)
+  return /^(history\.(nav|current)|panel\.(host|project|projects|clear|home|back|refresh|work|preview|chat|create|page|switch|retry|sessions|manage|picker)|projects(\.(host|page|refresh))?|project\.(sessions|status|open|use|work)|sessions(\.(search|page|refresh))?|session\.(detail|open)|archived(\.(page|detail))?|tasks|task\.detail|help|status|welcome|new|sync|remote\.page)$/.test(cmd)
+    || cmd === 'dm.reply' || cmd === 'dm.menu' || cmd === 'model.select'
     || (cmd === 'session' && /"arg":"new"/.test(payload))
     || (cmd === 'remote.action' && /"arg":"[^ "]+ (sessions(\.(page|refresh|search))?|session\.(detail|open)|new|sync|status|tasks)( |")/.test(payload))
     || /^card:[^:]+:[^:]+:select_static\|panel_(host|project)\|/.test(key);
@@ -203,11 +210,42 @@ function stringifyArgs(args: unknown[]): string {
 }
 
 export interface BridgeChannel {
+  mobile?: MobileDesk;
   channel: LarkChannel;
   disconnect(): Promise<void>;
 }
 
+interface WebPairing {
+  origin: string;
+  code: string;
+  linkToken: string;
+  expiresAt?: number;
+}
+
+function pairingCard({origin, code, linkToken, expiresAt}: WebPairing) {
+  if (!/^[\w-]{43}$/.test(linkToken) || !/^\d{8}$/.test(code) || URL.parse(origin)?.origin !== origin)
+    throw Error('网页配对信息无效。');
+  const end = expiresAt === undefined ? undefined : new Date(expiresAt);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const deadline = end && `${end.getMonth() + 1} 月 ${end.getDate()} 日 ${pad(end.getHours())}:${pad(end.getMinutes())}`;
+  const validity = end && end.getTime() - Date.now() < 5 * 60_000 ? '网页关闭前有效' : '5 分钟内有效';
+  const line = (content: string) => ({tag:'div', text:{tag:'plain_text', content}});
+  return {
+    schema:'2.0', config:{enable_forward:false,summary:{content:'青鸟网页配对'}},
+    header:{template:'blue',title:{tag:'plain_text',content:'连接青鸟网页版'}},
+    body:{elements:[
+      line('点击按钮一键连接。' + validity + '，请勿转发。'),
+      {tag:'button',text:{tag:'plain_text',content:'打开网页'},width:'fill',type:'primary_filled',
+        behaviors:[{type:'open_url',default_url:origin + '/#pair=' + linkToken}]},
+      ...(deadline ? [line(`网页将于 ${deadline}（Mac 时间）自动关闭。发送「关闭网页」可提前关闭。`)] : []),
+      line('若未自动连接，可在浏览器打开下方地址。\n备用配对码　' + code),
+      line(origin),
+    ]},
+  };
+}
+
 export interface StartChannelDeps {
+  web?: { pair(chat: string, message: string): Promise<WebPairing>; revoke(): void };
   cfg: AppConfig;
   agent: AgentAdapter;
   sessions: SessionStore;
@@ -307,6 +345,7 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         const mode = await chatModeCache.resolve(channel, firstMsg.chatId);
         await runAgentBatch({
           inline,
+          sessionSync,
           shutdown: signal,
           channel,
           agent,
@@ -336,9 +375,78 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     });
   };
   const pending = new PendingQueue(DEBOUNCE_MS, flush);
+  const mobile = deps.web && projectCatalog ? new MobileDesk({
+    agent, controls, catalog: projectCatalog, activeRuns, taskStore, pending, workspaces, sessions,
+    direct: chat => !shutdown.signal.aborted && guard.direct(chat) && !projectBindings?.findProjectByChat(chat),
+    submit(message, turn) {
+      const chat = message.chatId;
+      const route = dmSelection(workspaces, sessions, chat);
+      if (!route.cwd || route.browsing || (route.host !== 'local' && !route.grant))
+        throw new Error('网页会话已失效');
+      historyFor(channel).clear(chat);
+      sessionSync.stop(chat);
+      stopLiveView(channel);
+      queuedRoute.set(message, {
+        cwd:route.cwd, session:route.session, grant:route.grant,
+        selectionVersion:route.selectionVersion, projectKey:keyForRoute(route.cwd),
+      });
+      chatModeCache.rememberPrivate(chat);
+      flush(chat, [message], turn);
+    },
+  }) : undefined;
 
   // Counter for stdout reconnect escalation; reset on `reconnected`.
   let consecutiveReconnects = 0;
+
+  // The SDK does not serialize DMs. The first recipient check can touch disk,
+  // so remember arrival order before awaiting it. Closing must win over an
+  // earlier request, even while Cloudflare is still assigning the URL.
+  const webMessages = new Set<string>();
+  let receivedWeb = 0, handledWeb = 0, pairing = 0;
+  async function handleWeb(msg: NormalizedMessage, order: number) {
+    const {chatId, messageId} = msg;
+    const allowed = () => !shutdown.signal.aborted && guard.direct(chatId) &&
+      !projectBindings?.findProjectByChat(chatId) && cfg.accounts.app.id === controls.cfg.accounts.app.id &&
+      msg.senderId === owner && isUserAllowed(controls.cfg, owner) && owner === requireOwner(controls.cfg);
+    if (!messageId || !allowed() || webMessages.has(messageId)) return;
+    if (webMessages.size >= 1024) webMessages.delete(webMessages.values().next().value!);
+    webMessages.add(messageId);
+    if (order <= handledWeb) return;
+    handledWeb = order;
+    const web = deps.web;
+    if (!mobile || !web) {
+      await channel.send(chatId, {markdown:'网页未开启。启动青鸟时加上 `--web quick` 可按需开启临时公网链接，也可发「项目」继续使用飞书。'});
+      return;
+    }
+    if (['退出网页','关闭网页','/web logout'].includes(msg.content.trim())) {
+      pairing = 0;
+      web.revoke();
+      await channel.send(chatId, {markdown:'已退出网页，旧链接和配对码已失效。进行中的任务可用 /stop 停止。'});
+      return;
+    }
+    if (pairing) return;
+    pairing = order;
+    const current = () => pairing === order && allowed();
+    let issued = false;
+    try {
+      const ticket = await web.pair(chatId, messageId);
+      if (!current()) return;
+      if (ticket.expiresAt !== undefined && ticket.expiresAt <= Date.now())
+        throw new MobileError('临时网页已到期。');
+      issued = true;
+      await channel.send(chatId, {card:pairingCard(ticket)});
+    } catch (err) {
+      if (!current()) return;
+      // Never echo a provider or SDK exception, including a failed card payload.
+      if (issued) web.revoke();
+      const reason = !issued && err instanceof MobileError && !containsPairingLink(err.message)
+        ? err.message : '暂时无法发送网页配对信息。';
+      const markdown = /重试|重新发送/.test(reason) ? reason : reason + ' 请稍后重新发送「网页」。';
+      await channel.send(chatId, {markdown});
+    } finally {
+      if (pairing === order) pairing = 0;
+    }
+  }
 
   const clickEvents = new Map<string,number>();
   channel.on({
@@ -348,8 +456,14 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
         activeRuns.has(msg.chatId) ? taskStore.latestForScope(msg.chatId)?.taskId : undefined,
       ) : undefined;
       const group = msg.senderId === owner ? groupSelection(projectBindings, msg, activeRuns, taskStore) : undefined;
+      const webOrder = msg.chatType === 'p2p' && msg.rawContentType === 'text' &&
+        ['网页','/web','退出网页','关闭网页','/web logout'].includes(msg.content.trim()) ? ++receivedWeb : 0;
       if (shutdown.signal.aborted || !await guard.message(msg)) return;
       if(msg.chatType==='p2p') chatModeCache.rememberPrivate(msg.chatId);
+      if (webOrder) {
+        await handleWeb(msg, webOrder).catch(() => log.warn('web', 'pairing-reply-failed'));
+        return;
+      }
       await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, () =>
         intakeMessage({
           received, group, shutdown: shutdown.signal,
@@ -449,6 +563,11 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
       })]).finally(() => clearTimeout(timeout));
     },
     reconnecting: () => {
+      handledWeb = receivedWeb;
+      if (pairing) {
+        pairing = 0;
+        deps.web?.revoke();
+      }
       consecutiveReconnects++;
       log.warn('ws', 'reconnecting', { consecutive: consecutiveReconnects });
       // Stdout escalation — surface jitter that's hidden in the file log.
@@ -470,6 +589,10 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
     // can find them without scanning generic `ws.fail` entries.
     error: (err) => {
       const msg = err?.message ?? String(err);
+      if (containsPairingLink(msg) || containsPairingLink(err?.stack ?? '')) {
+        log.warn('ws', 'private-card-error');
+        return;
+      }
       if (/ENOTFOUND|getaddrinfo/.test(msg)) {
         log.fail('network', err, { kind: 'dns', code: err.code });
       } else if (/handshake|did not complete/.test(msg)) {
@@ -508,8 +631,10 @@ export async function startChannel(deps: StartChannelDeps): Promise<BridgeChanne
   });
 
   return {
-    channel,
+    channel, mobile,
     disconnect: async () => {
+      mobile?.close();
+      deps.web?.revoke();
       shutdown.abort();
       // A reconnect may reuse the WorkspaceStore in this process.
       workspaces.clearRemoteGrants();
@@ -650,7 +775,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     return topic?.codexThreadId === receivedSession && topic?.topicId === topicBinding?.topicId;
   };
   if (project && !currentGroup()) return;
-  const handled = await tryHandleCommand({
+  const context = {
     channel,
     msg,
     scope,
@@ -665,8 +790,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     taskStore,
     pending,
     sessionSync,
-  });
-  if (handled) {
+  };
+  if (await tryHandleCommand(context)) {
     // Only commands that explicitly stop or change the target may clear pending work.
     log.info('intake', 'command', { scope });
     return;
@@ -689,16 +814,25 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       return rejectMessage('项目或会话已变更。请确认当前会话后重发。');
     }
   }
-  const steering = msg.content.trimStart().startsWith('!');
+  const explicit = msg.content.trimStart().startsWith('!');
+  const dmTurn = received ? dmTurns.get(channel) : undefined;
+  const automatic = !!received?.currentTask && !!dmTurn && dmTurn.taskId === received.currentTask &&
+    dmTurn.version === received.selectionVersion && dmTurn.grant === received.grant && remoteText(msg);
+  const steering = explicit || automatic;
+  if (activeRuns.desktopRunning(scope))
+    return rejectMessage('Mac 正在处理上一条消息，请等待回复后再发送。');
   const receivedTask = received?.currentTask ?? deps.group?.currentTask;
   const sameSteeringTask = () => {
     const task = taskStore.latestForScope(scope);
     return !!receivedTask && activeRuns.has(scope) && task?.taskId === receivedTask &&
       task.status === 'running' && task.chatId === msg.chatId && task.createdBy === msg.senderId &&
-      task.topicId === msg.threadId;
+      task.topicId === msg.threadId && (!automatic || (
+        !!received.session && task.codexThreadId === received.session && task.cwd === received.cwd &&
+        task.projectKey === keyForRoute(task.cwd) && dmTurn === dmTurns.get(channel)
+      ));
   };
   if (steering && !sameSteeringTask())
-    return rejectMessage('当前没有可调整的运行中任务，未提交调整。');
+    return rejectMessage(automatic ? '当前任务暂时不能接收补充，请检查进度或待确认的操作。' : '当前没有可调整的运行中任务，未提交调整。');
   if (project && !topicBinding) {
     if (!await canStartTopic(channel,msg)) {
       return rejectMessage('未启动任务。请回复「Codex 工作话题」，或私聊机器人发「项目」，选好项目后点会话标题直接聊。');
@@ -734,6 +868,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     }
     const selected=workspaces.cwdFor(scope);
     const host=workspaces.selectedHost(scope) ?? 'local';
+    if (received && !selected && projectCatalog) return offerDmProjects(context);
     if (received && (host !== 'local' || selected?.startsWith('ssh://'))) {
       if (chatMode !== 'p2p' || msg.chatId !== scope || msg.senderId !== requireOwner(controls.cfg) ||
           project || topicBinding || msg.threadId) return;
@@ -753,7 +888,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
       if (received.currentTask || activeRuns.has(scope) || steering) {
         // Do not silently create another turn or replay a follow-up after a disconnect.
         if (!steering) {
-          return rejectMessage('当前服务器任务仍在运行。请等待完成，或在调整内容前加 !，也可发送 /stop。');
+          return rejectMessage('这条消息未提交。请在当前任务中补充，或等待任务结束。');
         }
         const task = taskStore.latestForScope(scope);
         if (!task || !sameSteeringTask() ||
@@ -764,6 +899,7 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
           return rejectMessage('无法确认正在运行的远程会话，未提交调整。');
         }
         const sent = await activeRuns.submitPrompt(scope, 'steer', msg.content.trim()).catch(() => false);
+        if (sent && dmTurn?.progress?.acknowledge()) return;
         return rejectMessage(sent ? '已把这条调整加入当前服务器任务。' : '未能提交调整，请检查当前任务状态。');
       }
       if (sessions.getRaw(scope)?.sessionId && !received.session) {
@@ -805,11 +941,15 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
     dmQuote = await fetchQuotedContext(channel, msg.replyToMessageId, msg.chatId);
     if (!localStillSelected()) return;
     if (!dmQuote) {
-      return rejectMessage('未提交任务。历史卡片或无法核实的引用不能指定会话。请先点「继续此会话」，再直接发送需求。');
+      return rejectMessage('未提交任务。引用旧回复不能指定会话。请用「会话」选中目标或点「继续此会话」，再直接发送需求。');
     }
   }
+  if (received && !steering && (received.currentTask || activeRuns.has(scope)) && getAgentBackend(controls.cfg) === 'codex')
+    return rejectMessage('这条消息未提交。请在当前飞书任务下直接发送文字，或等待任务结束。');
   if (await submitToActiveRun({
     dmQuote,
+    steering,
+    progress: dmTurn?.progress,
     stillSelected: () => localStillSelected() && (!steering || sameSteeringTask()),
     channel,
     activeRuns,
@@ -838,6 +978,8 @@ async function intakeMessage(deps: IntakeDeps): Promise<void> {
 
 async function submitToActiveRun(deps: {
   dmQuote?: QuotedContext;
+  steering: boolean;
+  progress?: DmProgress;
   stillSelected: () => boolean;
   channel: LarkChannel;
   activeRuns: ActiveRuns;
@@ -863,8 +1005,7 @@ async function submitToActiveRun(deps: {
     quotes,
     metadataFirst,
   );
-  const trimmed = msg.content.trimStart();
-  const kind = trimmed.startsWith('!') ? 'steer' : 'follow_up';
+  const kind = deps.steering ? 'steer' : 'follow_up';
   try {
     if (!deps.stillSelected()) return true;
     const submitted = await activeRuns.submitPrompt(
@@ -874,7 +1015,7 @@ async function submitToActiveRun(deps: {
       imagePaths,
       undefined,
     );
-    if (kind === 'steer') {
+    if (kind === 'steer' && !(submitted && deps.progress?.acknowledge())) {
       await channel.send(
         msg.chatId,
         { markdown: submitted ? '✓ 已把这条调整加入当前执行。' : '当前任务暂时不能接收执行中调整。' },
@@ -897,6 +1038,7 @@ async function submitToActiveRun(deps: {
 
 interface RunBatchDeps {
   inline?: CardTurn;
+  sessionSync: SessionSyncManager;
   shutdown: AbortSignal;
   channel: LarkChannel;
   agent: AgentAdapter;
@@ -1031,6 +1173,19 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     ) ?? fallbackTitle
     : fallbackTitle;
   if (deps.shutdown.aborted) return;
+  const feishuDm = !group && !inline?.web && mode === 'p2p' && getAgentBackend(controls.cfg) === 'codex';
+  const choice = feishuDm ? dmModelFor(workspaces, scope, ticket.cwd) : undefined;
+  if (choice && !remote) {
+    try {
+      await validateDmModel(agent, ticket.cwd, choice);
+    } catch {
+      if (deps.shutdown.aborted) return;
+      const notice = '无法确认所选模型，本次任务未执行。请发送「模型」重新选择。';
+      if (inline) await inline.finish(notice);
+      else await channel.send(chatId, { markdown: notice });
+      return;
+    }
+  }
   await checkRecipient(channel,chatId);
   if (deps.shutdown.aborted) return;
   // Nothing between this final check and agent.run may yield control: the
@@ -1049,6 +1204,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     return;
   }
   if (!project || project.cwd !== ticket.cwd || project.projectKey !== ticket.projectKey ||
+      (feishuDm && choice !== dmModelFor(workspaces, scope, ticket.cwd)) ||
       resumeFrom !== ticket.session || (topicBinding && (topicBinding.projectKey !== ticket.projectKey ||
       topicBinding.createdBy !== requireOwner(controls.cfg))) ||
       (!boundProject && (mode !== 'p2p' || scope !== chatId || workspaces.cwdFor(scope) !== ticket.cwd ||
@@ -1105,17 +1261,41 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   });
   log.info('task', 'created', { taskId: task.taskId, scope });
 
+  const replyMode = remote ? 'card' : getMessageReplyMode(controls.cfg);
+  const dmProgress = feishuDm && !inline && replyMode !== 'text' ? new DmProgress({
+    channel, chatId, owner: firstMsg.senderId, project, taskId: task.taskId, title,
+    session: resumeFrom, selectionVersion: ticket.selectionVersion, grant: ticket.grant,
+    modelLabel: choice?.label,
+  }) : undefined;
+  const onTurnDiff = inline?.onTurnDiff ?? dmProgress?.onTurnDiff;
+  // A website login may request a handoff, but only the owner's original DM
+  // approval card can authorize the single, verbatim message.
+  const desktopContinuation = !group && !remote && resumeFrom && mode === 'p2p' &&
+    (feishuDm || inline?.web) && batch.length === 1 && remoteText(firstMsg) &&
+    !attachments.length && !quotes.length && prompt === firstMsg.content.trim() ? {
+      current: () => !deps.shutdown.aborted && (!inline || inline.current()) &&
+        !projectBindings?.findProjectByChat(chatId) && scope === chatId &&
+        firstMsg.senderId === requireOwner(controls.cfg) && isUserAllowed(controls.cfg,firstMsg.senderId) &&
+        isProjectAllowed(controls.cfg,ticket.projectKey,firstMsg.senderId) &&
+        dmReady(workspaces,scope,ticket.selectionVersion) && workspaces.cwdFor(scope) === cwd &&
+        (workspaces.selectedHost(scope) ?? 'local') === 'local' &&
+        sessions.resumeFor(scope,cwd) === resumeFrom && taskStore.latestForScope(scope)?.taskId === task.taskId,
+    } : undefined;
   let run: ReturnType<AgentAdapter['run']>;
   try {
     const executor = remote ? agentForRoute(agent, cwd) : agent;
     if (remote && executor === agent) throw new Error('服务器执行通道不可用。');
     run = executor.run({
       prompt,
+      ...(desktopContinuation ? { desktopContinuation } : {}),
       clientUserMessageId: inline ? task.taskId : lastMsg.messageId,
+      ...(onTurnDiff ? { onTurnDiff } : {}),
       title,
       sessionId: resumeFrom,
       cwd,
-      model: getOmpModel(controls.cfg),
+      ...(inline?.model ? { model:inline.model, effort:inline.effort }
+        : choice ? { model:choice.model, effort:choice.effort }
+        : !remote ? { model:getOmpModel(controls.cfg) } : {}),
       imagePaths,
       stopGraceMs: getAgentStopGraceMs(controls.cfg),
     });
@@ -1135,6 +1315,15 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
     throw err;
   }
   const handle = activeRuns.register(scope, run);
+  if (feishuDm) {
+    dmTurns.set(channel, { taskId: task.taskId, version: ticket.selectionVersion, grant: ticket.grant, progress: dmProgress });
+    // Freeze the previous reader instead of showing the new reply twice.
+    if (!inline) {
+      deps.sessionSync.stop(scope);
+      historyFor(channel).continueInChat(scope);
+      stopLiveView(channel);
+    }
+  }
 
   // Resolve idle-timeout for this run: scope override (on SessionEntry) wins
   // over global default (preferences). 0 / undefined = no watchdog.
@@ -1150,12 +1339,15 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
   }
 
   // Remote progress cards identify the server and target the exact task on stop.
-  const replyMode = remote ? 'card' : getMessageReplyMode(controls.cfg);
   log.info('flush', 'reply-mode', { mode: replyMode });
 
   // Re-read prefs on every flush so toggling /config mid-stream takes
   // effect immediately. Cheap object lookups, no allocation when on.
   const filterForPrefs = (state: RunState): RunState => {
+    if (state.ui.statuses['Mac 轮次']) {
+      const { ['Mac 轮次']: _turnId, ...statuses } = state.ui.statuses;
+      state = {...state, ui:{...state.ui,statuses}};
+    }
     if (getShowToolCalls(controls.cfg)) return state;
     return { ...state, blocks: state.blocks.filter((b) => b.kind !== 'tool') };
   };
@@ -1228,7 +1420,7 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           setUiTarget(channel, existing.messageId, target);
           return;
         }
-        const sent = await sendManagedCard(channel, chatId, renderOmpUiRequestCard(request, scope), lastMsg.messageId, threadScoped);
+        const sent = await sendManagedCard(channel, chatId, renderOmpUiRequestCard(request, scope), inline?.web ? undefined : lastMsg.messageId, threadScoped);
         setUiTarget(channel, sent.messageId, target);
         uiCards.set(request.id, { messageId: sent.messageId, title: request.title, approval: request.method === 'approval' });
       } catch (err) {
@@ -1303,15 +1495,22 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
         const block = state.blocks.at(-1);
         const status = state.footer === 'waiting_input' ? '请处理飞书中的审批或输入请求。'
           : block?.kind === 'text' ? block.content.slice(-220) : footerText(state.footer);
-        if (status) inline.progress(task.taskId, status);
+        if (inline.web) {
+          const waiting = handle.pendingUiRequests.size > 0;
+          inline.progress(task.taskId, waiting
+            ? state.ui.desktopApproval ? '请回飞书私聊，点「交给 Mac 继续」' : '请在飞书中处理审批或输入请求'
+            : state.ui.statuses['Mac 接续'] ?? footerText(state.footer) ?? '执行中',
+            waiting ? { ...state, footer:'waiting_input' } : state);
+        }
+        else if (status) inline.progress(task.taskId, status);
       }, uiHooks);
       finishTask(state);
-      const notice = state.terminal === 'done' ? undefined :
-        state.terminal === 'interrupted' ? '已停止任务。' : '本轮执行未完成，请检查任务状态。';
-      const reply = state.blocks.filter(b => b.kind === 'text').map(b => b.content).join('\n');
-      await inline.finish(notice, reply);
-    } else if (replyMode === 'card') {
-      const progress = new ReliableProgress(
+      const notice = state.terminal === 'done' ? undefined : desktopNotice(state.errorMsg) ??
+        (state.ui.statuses['Mac 接续'] ? desktopMessages.unknown :
+          state.terminal === 'interrupted' ? (remote ? '已请求停止，请核对远端状态。' : '已停止任务。') : '本轮执行未完成，请检查任务状态。');
+      await inline.finish(notice, visibleReply(state));
+    } else if (dmProgress || replyMode === 'card') {
+      const progress = dmProgress ?? new ReliableProgress(
         channel,
         chatId,
         sendOpts,
@@ -1333,12 +1532,14 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
           idleTimeoutMs,
           async (state) => {
             await persistTaskState(state);
-            await progress.update(state);
+            const visible = dmProgress ? filterForPrefs(state) : state;
+            await progress.update(dmProgress && handle.pendingUiRequests.size && visible.terminal === 'running'
+              ? { ...visible, footer: 'waiting_input' } : visible);
           },
           uiHooks,
         );
         finishTask(finalState);
-        await progress.complete(finalState);
+        await progress.complete(dmProgress ? filterForPrefs(finalState) : finalState);
       } catch (err) {
         failTask(err);
         await progress.fail(err);
@@ -1400,9 +1601,10 @@ async function runAgentBatch(deps: RunBatchDeps): Promise<void> {
       }
     }
     activeRuns.unregister(scope, run);
+    if (dmTurns.get(channel)?.taskId === task.taskId) dmTurns.delete(channel);
     // A new Feishu topic has no session to follow until its first turn. Start
     // following only once, after persistence, without delaying task cleanup.
-    if (!inline && !resumeFrom && expectedSession && !deps.shutdown.aborted &&
+    if (!feishuDm && !inline && !resumeFrom && expectedSession && !deps.shutdown.aborted &&
         taskStore.get(task.taskId)?.status==='succeeded' && agent.readHistory) {
       try {
         const reader=remote ? agentForRoute(agent,cwd) : agent;
@@ -1429,7 +1631,7 @@ function taskPatchFromRunState(state: RunState): Partial<TaskRecord> {
   const diffStatus = state.ui.statuses['代码改动'];
   const changedLines = diffStatus?.match(/(\d+)\s*行/)?.[1];
   const currentTool = [...tools].reverse().find((tool) => tool.tool.status === 'running')?.tool.name;
-  const stage = state.ui.statuses['会话状态']
+  const stage = (state.terminal === 'running' ? state.ui.statuses['Mac 接续'] : undefined) ?? state.ui.statuses['会话状态']
     ?? (state.footer === 'tool_running' ? currentTool ?? '调用工具' : footerText(state.footer));
 
   return {

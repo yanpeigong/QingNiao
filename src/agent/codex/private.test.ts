@@ -54,6 +54,70 @@ function fixture(rpc: Rpc = goodServer) {
   return {client,adapter,send};
 }
 
+describe('private model selection', () => {
+  const model = {
+    model: 'test-mini', displayName: 'Test Mini', isDefault: true,
+    defaultReasoningEffort: 'high',
+    supportedReasoningEfforts: ['low', 'high', 'high', 'bad effort'].map(reasoningEffort => ({
+      reasoningEffort, description: 'private metadata',
+    })),
+  };
+
+  it('checks project access and limits results to visible, supported choices across pages', async () => {
+    const { adapter, send } = fixture(async (method, p) => {
+      if (method !== 'model/list') throw Error('Unexpected execution');
+      if (p.cursor) return { data: [model, {
+        model: 'test-other', displayName: 'unsafe\u202ename', defaultReasoningEffort: 'high',
+      }] };
+      return {
+        data: [null, {}, { model: 'bad\nname' }, { model: 'test-hidden', hidden: true }, model],
+        nextCursor: 'next',
+      };
+    });
+    await expect(adapter.listModels('/outside')).rejects.toThrow();
+    expect(send).not.toHaveBeenCalled();
+    await expect(adapter.listModels(root)).resolves.toEqual([
+      { model: 'test-mini', displayName: 'Test Mini', isDefault: true, efforts: ['low', 'high'], defaultEffort: 'high' },
+      { model: 'test-other', displayName: 'test-other', isDefault: false, efforts: [] },
+    ]);
+    expect(send.mock.calls).toEqual([
+      ['model/list', { limit: 100, includeHidden: false }],
+      ['model/list', { limit: 100, includeHidden: false, cursor: 'next' }],
+    ]);
+    send.mockImplementation(async () => ({ data: [model], nextCursor: 'repeated' }));
+    await expect(adapter.listModels(root)).rejects.toThrow('分页');
+  });
+
+  it.each(['existing', undefined])('sets model and effort only on the protected initial turn for %s', async sessionId => {
+    const { adapter, send } = fixture(async (method, p) =>
+      method === 'model/list' ? { data: [model] } : goodServer(method, p));
+    const run = adapter.run({ cwd: root, sessionId, prompt: 'test', model: 'test-mini', effort: 'high' });
+    const events = run.events[Symbol.asyncIterator]();
+    expect((await events.next()).value).toMatchObject({ type: 'system', model: 'test-mini' });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(send).toHaveBeenCalledWith('turn/start', expect.objectContaining({
+      threadId: sessionId ?? 'new', cwd: root, permissions: 'bridge_private', approvalPolicy: 'on-request',
+      approvalsReviewer: 'user', model: 'test-mini', effort: 'high',
+    }));
+    expect(await run.submitPrompt!('steer', 'next')).toBe(true);
+    const steer = send.mock.calls.find(([method]) => method === 'turn/steer')![1];
+    expect(steer).not.toHaveProperty('model');
+    expect(steer).not.toHaveProperty('effort');
+    await run.stop();
+  });
+
+  it('does not forward malformed model overrides or allow them to replace sandbox settings', async () => {
+    const { client, send } = fixture();
+    const threadId = 'existing';
+    await client.request('thread/resume', { threadId, cwd: root });
+    for (const option of [
+      { model: 'x\ny' }, { model: { config: true } }, { effort: 'high' },
+      { model: 'test-mini', effort: { permissions: 'unrestricted' } },
+    ]) await expect(client.request('turn/start', { threadId, ...option })).rejects.toThrow();
+    expect(send).not.toHaveBeenCalledWith('turn/start', expect.anything());
+  });
+});
+
 describe('private local sessions',()=>{
   it('restricts list RPCs to pinned local roots, no archive or other accounts, and includes pages',async()=>{
     const {adapter,send}=fixture();

@@ -11,6 +11,7 @@ export default defineConfig([
     sourcemap: false,
     splitting: false,
     dts: false,
+    onSuccess: 'node src/mobile/build.mjs',
   },
   {
     entry: { index: 'src/index.ts' },

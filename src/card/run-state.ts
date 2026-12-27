@@ -11,10 +11,11 @@ export interface ToolEntry {
 }
 
 export type Block =
-  | { kind: 'text'; content: string; streaming: boolean }
+  | { kind: 'text'; content: string; streaming: boolean; interaction?: boolean }
   | { kind: 'tool'; tool: ToolEntry };
 
 export interface UiState {
+  desktopApproval?: boolean;
   title?: string;
   statuses: Record<string, string>;
   widgets: Record<string, AgentUiWidget>;
@@ -42,6 +43,12 @@ export interface RunState {
   /** Set when terminal === 'idle_timeout' — how long OMP was idle before
    * the watchdog gave up (so the message can say "N 分钟无响应"). */
   idleTimeoutMinutes?: number;
+}
+
+// Approval and form prompts are already shown separately. They are not
+// part of the assistant's answer when an inline view falls back to the stream.
+export function visibleReply(state: RunState) {
+  return state.blocks.flatMap(block => block.kind === 'text' && !block.interaction ? [block.content] : []).join('\n');
 }
 
 export const initialState: RunState = {
@@ -133,10 +140,13 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
     case 'ui_request': {
       return {
         ...state,
+        ...(evt.request.method === 'approval' && evt.request.approvalScope === 'desktop'
+          ? {ui:{...state.ui, desktopApproval:true}} : {}),
         blocks: [
           ...closeStreamingText(state.blocks),
           {
             kind: 'text',
+            interaction: true,
             content: evt.request.method === 'approval'
               ? '请在飞书审批卡上核对操作和权限。'
               : `助手需要用户交互：**${evt.request.title}**\n\n已发送交互卡片，请在那里完成操作。`,
@@ -152,7 +162,7 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
         ...state,
         blocks: [
           ...closeStreamingText(state.blocks),
-          { kind: 'text', content: '这项请求已关闭。', streaming: false },
+          { kind: 'text', interaction: true, content: '这项请求已关闭。', streaming: false },
         ],
         footer: state.footer === 'waiting_input' ? null : state.footer,
       };
@@ -164,6 +174,10 @@ export function reduce(state: RunState, evt: AgentEvent): RunState {
       };
 
     case 'ui_status':
+      if (evt.status.key === 'Mac 接续' && state.ui.desktopApproval) {
+        return {...state, footer:'thinking', ui:{...state.ui, desktopApproval:false,
+          statuses:updateStatus(state.ui.statuses, evt.status.key, evt.status.text)}};
+      }
       return { ...state, ui: { ...state.ui, statuses: updateStatus(state.ui.statuses, evt.status.key, evt.status.text) } };
 
     case 'ui_widget':

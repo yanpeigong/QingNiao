@@ -14,6 +14,7 @@ import {
   runServiceStatus,
   runServiceStop,
   runServiceUnregister,
+  type ServiceStartOptions,
 } from './commands/service';
 import { runStart } from './commands/start';
 import { runSetup } from './commands/setup';
@@ -43,7 +44,9 @@ program
   .description('Run the bridge in the foreground (was `start` in older versions)')
   .option('-c, --config <path>', 'path to config file')
   .option('--skip-check-lark-cli', 'skip lark-cli pre-flight check (auto-install + bind)')
-  .action(async (opts: { config?: string; skipCheckLarkCli?: boolean }) => {
+  .option('--web <origin|quick>', 'use a fixed HTTPS origin, http://127.0.0.1:4317, or quick for an on-demand two-hour Cloudflare tunnel')
+  .option('--web-port <port>', 'local loopback port for --web (default 4317)')
+  .action(async (opts: { config?: string; skipCheckLarkCli?: boolean; web?: string; webPort?: string }) => {
     await runStart(opts);
   });
 
@@ -67,7 +70,9 @@ program
   .command('start')
   .description('Install (if needed) and start the bridge as an OS-managed daemon')
   .option('--skip-check-lark-cli', 'skip lark-cli pre-flight check (auto-install + bind)')
-  .action(async (opts: { skipCheckLarkCli?: boolean }) => {
+  .option('--web <origin|quick>', 'macOS mobile access via a fixed origin or quick for an on-demand two-hour Cloudflare tunnel (omit for Feishu only)')
+  .option('--web-port <port>', 'local loopback port for --web (default 4317)')
+  .action(async (opts: ServiceStartOptions) => {
     await runServiceStart(opts);
   });
 

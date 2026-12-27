@@ -99,6 +99,8 @@ export interface AppAccess {
 }
 
 export interface AppPreferences {
+  /** Follow the validated Codex desktop registry for this private installation. */
+  autoAuthorizeCodexProjects?: boolean;
   /** Selects the agent runtime. OMP remains the backwards-compatible default. */
   agentBackend?: 'omp' | 'codex';
   /** Codex executable used for the app-server transport. */

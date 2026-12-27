@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto';
 import type { AgentAdapter, AgentAdditionalContext, AgentApprovalDecision, AgentEvent, AgentRun, AgentRunOptions, AgentUiResponse } from '../types';
 import { log } from '../../core/logger';
 import { liveAccess } from '../../project/access';
-import { CodexAppServerClient, type JsonRpcNotification, type JsonRpcServerRequest } from './app-server';
+import { ActiveWriterError, CodexAppServerClient, type JsonRpcNotification, type JsonRpcServerRequest } from './app-server';
+import { DesktopHandoff, desktopMessages } from './desktop-queue';
 import type { HistoryPage, SessionActivity, SessionDetail, SessionPage, SessionSummary } from '../../project/types';
 
 interface QueueValue<T> { value?: T; done?: boolean }
@@ -78,6 +79,10 @@ export class CodexAdapter implements AgentAdapter {
 
   async close(): Promise<void> {
     await this.client.close();
+  }
+
+  listModels(cwd: string) {
+    return this.client.listModels(cwd);
   }
 
   /**
@@ -360,6 +365,7 @@ export class CodexAdapter implements AgentAdapter {
 
   run(opts: AgentRunOptions): AgentRun {
     const client = this.client;
+    const { model, effort } = opts;
     const access = client.privateTest && !client.remote ? liveAccess() : undefined;
     let localToken: string | undefined;
     // Keep approval authority bound to the original run, even if a second
@@ -384,6 +390,7 @@ export class CodexAdapter implements AgentAdapter {
     let replacementStarted = false;
     let stopped = false;
     let settled = false;
+    let handoff: DesktopHandoff | undefined;
     let unsubscribe: (() => void) | undefined;
     let unsubscribeDisconnect: (() => void) | undefined;
     let unsubscribeRequests: (() => void) | undefined;
@@ -401,6 +408,7 @@ export class CodexAdapter implements AgentAdapter {
     const finish = (): void => {
       if (settled) return;
       settled = true;
+      handoff?.close();
       unsubscribe?.();
       unsubscribeRequests?.();
       unsubscribeDisconnect?.();
@@ -430,6 +438,8 @@ export class CodexAdapter implements AgentAdapter {
           const turn = await requestTurn<{ id?: string; turn?: { id?: string } }>('turn/start', {
             threadId,
             input: [{ type: 'text', text: opts.prompt, text_elements: [] }],
+            ...(model !== undefined ? { model } : {}),
+            ...(effort !== undefined ? { effort } : {}),
             ...(opts.clientUserMessageId ? { clientUserMessageId: opts.clientUserMessageId } : {}),
             ...(opts.cwd ? { cwd: opts.cwd } : {}),
             ...(opts.additionalContext ? { additionalContext: opts.additionalContext } : {}),
@@ -515,6 +525,7 @@ export class CodexAdapter implements AgentAdapter {
         queue.push({ type: 'ui_status', status: { key: '会话状态', text } });
       } else if (message.method === 'turn/diff/updated') {
         const diff = typeof params.diff === 'string' ? params.diff : '';
+        if (turnId && params.turnId === turnId) opts.onTurnDiff?.(diff);
         queue.push({ type: 'ui_status', status: { key: '代码改动', text: diff ? `已生成改动（${diff.split('\n').length} 行）` : '暂无改动' } });
       } else if (message.method === 'thread/tokenUsage/updated') {
         const usage = params.tokenUsage as {
@@ -709,14 +720,26 @@ export class CodexAdapter implements AgentAdapter {
         if (stopped) return;
         if (client.privateTest) unsubscribeDisconnect = client.onDisconnect(() => {
           clearUi();
-          if (!settled && !stopped) queue.push({ type: 'error', message: client.remote
+          if (!settled && !stopped) queue.push({ type: 'error', message: handoff
+            ? handoff.submitted ? desktopMessages.unknown : desktopMessages.unavailable
+            : client.remote
             ? 'SSH 连接已断开，远端任务状态未知。请检查服务器上的会话，任务不会自动重发。'
             : '本机 Codex 连接已断开。请检查原会话，任务不会自动重发。' });
           finish();
         });
         unsubscribe = this.client.onNotification(handleNotification);
         unsubscribeRequests = this.client.onServerRequest(handleServerRequest);
-        effectiveModel = opts.model ?? (opts.sessionId ? await this.resolveDefaultModel() : undefined);
+        // SSH execution owns a different connection from the picker. Check
+        // explicit remote choices and model/effort pairs again before even
+        // opening a writer. Local model-only overrides may come from config.
+        if (effort !== undefined || (client.remote && model !== undefined)) {
+          const selected = opts.cwd && model
+            ? (await this.listModels(opts.cwd)).find(entry => entry.model === model)
+            : undefined;
+          if (!selected || (effort !== undefined && !selected.efforts.includes(effort)))
+            throw new Error('当前主机不支持所选模型或推理强度，请重新选择。');
+        }
+        effectiveModel = model ?? (opts.sessionId ? await this.resolveDefaultModel() : undefined);
         if (opts.sessionId) log.info('codex', 'resolved-model', { sessionId: opts.sessionId, model: effectiveModel ?? null });
         let thread: ThreadResponse;
         if (stopped) return;
@@ -728,6 +751,27 @@ export class CodexAdapter implements AgentAdapter {
               ...(opts.cwd ? { cwd: opts.cwd } : {}),
           });
           } catch (err) {
+            if (err instanceof ActiveWriterError && err.threadId === opts.sessionId &&
+                client.privateTest && !client.remote && opts.desktopContinuation && opts.cwd &&
+                !opts.imagePaths?.length && !opts.additionalContext && opts.prompt.trim()) {
+              if (stopped || settled) return;
+              if (model || effort) throw new Error(desktopMessages.model);
+              const route = opts.desktopContinuation;
+              const verify = () => {
+                verifyRun();
+                if (stopped || settled || !route.current()) throw Error();
+              };
+              verify();
+              // The writer is another process. Neither its notifications nor
+              // its approval requests belong to this bridge connection.
+              unsubscribe?.();
+              unsubscribeRequests?.();
+              queue.push({type:'system',sessionId:opts.sessionId,cwd:opts.cwd});
+              handoff = new DesktopHandoff(opts.prompt, event => queue.push(event), verify);
+              await client.continueOnDesktop(err, opts.cwd, handoff);
+              finish();
+              return;
+            }
             if (!isMissingRolloutError(err)) throw err;
             if (client.privateTest) throw new Error('原会话缺少可恢复的记录，未新建或替换会话。');
             queue.push({ type: 'ui_notice', message: '原 Codex 会话没有可恢复的执行记录，已自动新建会话。', level: 'warning' });
@@ -751,7 +795,8 @@ export class CodexAdapter implements AgentAdapter {
           input: [{ type: 'text', text: opts.prompt, text_elements: [] }],
           ...(opts.clientUserMessageId ? { clientUserMessageId: opts.clientUserMessageId } : {}),
           ...(opts.cwd ? { cwd: opts.cwd } : {}),
-          ...(opts.sessionId && effectiveModel && !replacementStarted ? { model: effectiveModel } : {}),
+          ...(effectiveModel && !replacementStarted ? { model: effectiveModel } : {}),
+          ...(effort !== undefined ? { effort } : {}),
           ...(opts.additionalContext ? { additionalContext: opts.additionalContext } : {}),
         });
         turnId = turn.turn?.id ?? turn.id;
@@ -767,6 +812,7 @@ export class CodexAdapter implements AgentAdapter {
 
     return {
       events: queue,
+      get desktopRunning() { return handoff?.submitted === true && !settled; },
       async stop() {
         stopped = true;
         if (threadId && turnId && !settled) {
@@ -775,6 +821,7 @@ export class CodexAdapter implements AgentAdapter {
         finish();
       },
       respondToUi(requestId: string, response: AgentUiResponse): boolean {
+        if (handoff) return !stopped && !settled && handoff.respond(requestId, response);
         const pending = pendingUi.get(requestId);
         if (!pending || stopped || settled) return false;
         if (client.privateTest) {

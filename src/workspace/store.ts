@@ -3,9 +3,10 @@ import { paths } from '../config/paths';
 import { writeAtomicFile } from '../config/atomic-file';
 import { log } from '../core/logger';
 import { remoteInfo, routeToken } from '../project/routes';
+import { liveAccess, type ProjectAccess } from '../project/access';
 
 interface WorkspaceData {
-  chats: Record<string, { cwd?: string; host?: string; browsing?: boolean }>;
+  chats: Record<string, { cwd?: string; host?: string; browsing?: boolean; registryToken?: string }>;
   named: Record<string, string>;
 }
 
@@ -44,7 +45,32 @@ export class WorkspaceStore {
   }
 
   cwdFor(chatId: string): string | undefined {
-    return this.data.chats[chatId]?.cwd;
+    const saved = this.data.chats[chatId];
+    const access = liveAccess();
+    if (saved?.cwd && access?.autoAuthorize && (!access.lookup(saved.cwd) ||
+        access.token(saved.cwd) !== saved.registryToken)) return;
+    return saved?.cwd;
+  }
+
+  // Only upgrade selections backed by an existing manual grant. A freshly
+  // registered project must never inherit a removed project's conversation.
+  syncDesktopSelections(access: ProjectAccess): string[] {
+    const expired: string[] = [];
+    if (!access.fresh || !access.autoAuthorize) return expired;
+    for (const [chat, value] of Object.entries(this.data.chats)) {
+      const { cwd, registryToken } = value;
+      if (!cwd) continue;
+      const current = access.lookup(cwd) && access.token(cwd);
+      if (current && registryToken === current) continue;
+      if (current && !registryToken && access.manuallyGranted(cwd)) {
+        this.select(chat, { ...value, registryToken: current });
+      } else {
+        this.remoteGrants.delete(chat);
+        this.select(chat, { host: value.host });
+        expired.push(chat);
+      }
+    }
+    return expired;
   }
 
   selectedHost(chatId: string): string | undefined {
@@ -60,6 +86,8 @@ export class WorkspaceStore {
   }
 
   private select(chatId: string, next: WorkspaceData['chats'][string]): void {
+    const access = liveAccess();
+    if (next.cwd && access?.autoAuthorize) next.registryToken = access.token(next.cwd);
     this.selections.set(chatId, Symbol('selection'));
     this.data.chats[chatId] = next;
     this.schedulePersist();
@@ -82,7 +110,7 @@ export class WorkspaceStore {
 
   setReady(chatId: string, cwd: string): void {
     const selected = this.data.chats[chatId];
-    if (!selected || selected.cwd !== cwd) return;
+    if (!selected || this.cwdFor(chatId) !== cwd) return;
     this.select(chatId, { ...selected, browsing: undefined });
   }
 

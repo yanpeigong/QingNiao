@@ -1,7 +1,7 @@
 import { randomBytes, createHash } from 'node:crypto';
 import type { LarkChannel } from '@larksuiteoapi/node-sdk';
 import type { AgentAdapter } from '../agent/types';
-import { historyCard, historyPartCount, type HistoryCardData } from '../card/history';
+import { historyCard, historyPartCount, historySnapshot, RECENT_TURNS, type HistoryCardData } from '../card/history';
 import { checkRecipient, projectTopic } from '../private-channel';
 import { requireOwner } from '../private-test';
 import { projectDisplayName } from '../project/display';
@@ -16,7 +16,7 @@ type View = {
   scope: string; chat: string; owner: string; dm: boolean; project: Project; title: string;
   agent: AgentAdapter; session: string; topic?: TopicBinding; preview: boolean; historyOnly: boolean; archived: boolean;
   valid: () => boolean; live: boolean; revision: string; id?: string;
-  page?: HistoryPage; index: number; cursors: (string | undefined)[]; expanded?: Position;
+  page?: HistoryPage; index: number; cursors: (string | undefined)[]; expanded?: Position; showAll?: boolean;
   timer?: NodeJS.Timeout; busy: boolean; delayedUntil: number; failures: number;
   fingerprint?: string; waiting?: boolean; writing?: Promise<void>;
   version?: symbol; composer: boolean; pending?: HistoryCardData['pending'];
@@ -26,10 +26,14 @@ type View = {
 // The callbacks belong to just one submission on one card. No method
 // looks up the next selected view to display a late result.
 export interface CardTurn {
+  web?: boolean;
+  onTurnDiff?(diff: string): void;
+  model?: string;
+  effort?: string;
   current(): boolean;
   ready(): Promise<boolean>;
   bind(session: string): void;
-  progress(taskId: string, status: string): void;
+  progress(taskId: string, status: string, state?: import('../card/run-state').RunState): void;
   finish(notice?: string, answer?: string): Promise<void>;
 }
 
@@ -197,6 +201,18 @@ export class HistoryDesk {
     };
   }
 
+  continueInChat(scope: string) {
+    const v = this.screens.get(scope);
+    if (v?.dm && v.id && !v.pending && this.current(v)) {
+      const card = historySnapshot(projectDisplayName(v.project), v.title, v.page?.turns.at(-1));
+      // Serialize with previous edits, but never wait for IM delivery while
+      // Codex is already running. A failed edit cannot revive the composer.
+      void this.patch(v.id, card, () => !this.closed && v.valid()).catch(() =>
+        log.warn('history', 'snapshot-update-failed'));
+    }
+    this.clear(scope);
+  }
+
   clear(scope: string) {
     for (const key of [scope, scope + '#preview']) {
       const v = this.screens.get(key);
@@ -262,7 +278,7 @@ export class HistoryDesk {
     const card = historyCard({
       page: v.page, project: projectDisplayName(v.project), title: v.title,
       pageIndex: v.index, expanded: v.expanded, live: v.live, revision, preview: v.preview, historyOnly: v.historyOnly, direct: v.dm, inline: v.inline,
-      composer: v.composer, draft: !v.session, pending: v.pending,
+      composer: v.composer, draft: !v.session, pending: v.pending, showAll: v.showAll,
       notice: notice ?? (v.waiting ? '有新对话，点「回到最新」查看。' : undefined),
     });
     if (v.id) await this.patch(v.id, card, () => this.current(v));
@@ -419,8 +435,8 @@ export class HistoryDesk {
 
   // The session id returned by resume is rechecked by the normal, explicit
   // session.open command. All other controls are strictly read-only.
-  async navigate(ctx: CommandContext, project: Project, args: string): Promise<'done' | 'expired' | { resume: string }> {
-    const matched = /^nav ([a-f0-9]{20}) (older|newer|latest|refresh|start|stop|back|resume|expand (\d+) (\d+))$/.exec(args);
+  async navigate(ctx: CommandContext, project: Project, args: string): Promise<'done' | 'expired' | 'more' | { resume: string }> {
+    const matched = /^nav ([a-f0-9]{20}) (older|newer|latest|refresh|start|stop|back|resume|more|all|collapse|expand (\d+) (\d+))$/.exec(args);
     const v = [...this.screens.values()].find(it => it.id === ctx.msg.messageId);
     if (!ctx.fromCardAction || ctx.channel !== this.channel || !v?.page || !matched || !this.current(v) ||
       ctx.msg.senderId !== v.owner || ctx.msg.chatId !== v.chat || (ctx.chatMode === 'p2p') !== v.dm || ctx.msg.chatType !== (v.dm ? 'p2p' : 'group') ||
@@ -428,9 +444,20 @@ export class HistoryDesk {
       (v.topic && (ctx.msg.threadId !== v.topic.topicId || (ctx.msg.rootId && ctx.msg.rootId !== v.topic.rootMessageId)))) return 'expired';
     if (v.writing) await v.writing.catch(() => { });
     if (!this.current(v) || !v.page) return 'expired';
-    if (v.busy || !v.session) return 'done';
+    if (v.busy) return 'done';
     const action = matched[2]!;
     if (v.revision !== matched[1]) return 'expired';
+    // Settings are available on a fresh draft before a thread ID exists.
+    // Never let a preview or a stale picker act on the current conversation.
+    if (action === 'more') {
+      if (!v.dm || !v.composer || v.preview || v.archived || v.historyOnly || v.pending ||
+          v.index || v.expanded || v.scope !== ctx.scope || ctx.msg.threadId ||
+          ctx.workspaces.isBrowsing?.(v.chat) ||
+          (hostForRoute(project.cwd) !== 'local' && !ctx.workspaces.remoteEnabled?.(v.chat, project.cwd)))
+        return 'expired';
+      return 'more';
+    }
+    if (!v.session) return 'done';
     if (v.preview && !v.dm) v.previewScope = ctx.scope;
     if (action === 'resume') {
       if (!v.preview || v.archived || v.historyOnly) return 'expired';
@@ -441,11 +468,18 @@ export class HistoryDesk {
     v.delayedUntil = ctx.editAfter ?? 0;
     const before = {
       index: v.index, cursors: v.cursors, page: v.page, expanded: v.expanded,
-      waiting: v.waiting, live: v.live, fingerprint: v.fingerprint
+      waiting: v.waiting, live: v.live, fingerprint: v.fingerprint, showAll: v.showAll,
     };
     try {
-      if (action.startsWith('expand ')) {
+      // Toggle the cached page locally. Keep opaque cursors and source turn
+      // indices unchanged so a long reply can reopen at the same position.
+      const foldable = v.dm && v.index === 0 && v.page.turns.length > RECENT_TURNS;
+      if (action === 'all' || action === 'collapse') {
+        if (!foldable || v.expanded || !!v.showAll === (action === 'all')) return 'expired';
+        v.showAll = action === 'all';
+      } else if (action.startsWith('expand ')) {
         const turn = Number(matched[3]), part = Number(matched[4]);
+        if (foldable && !v.showAll && turn < v.page.turns.length - RECENT_TURNS) return 'expired';
         const item = v.page.turns[turn];
         if (!item || !Number.isSafeInteger(part) || part >= historyPartCount(item)) return 'expired';
         v.expanded = { turn, part };
@@ -457,6 +491,7 @@ export class HistoryDesk {
         let index = v.index;
         let cursor = v.cursors[index];
         if (action === 'older') {
+          if (foldable && !v.showAll) return 'expired';
           cursor = v.page.nextCursor;
           if (!cursor || v.cursors.slice(0, index + 1).includes(cursor)) return 'expired';
           index++;
@@ -475,6 +510,7 @@ export class HistoryDesk {
         v.cursors = [...v.cursors.slice(0, index), cursor];
         v.page = page;
         v.expanded = undefined;
+        if (action === 'latest') v.showAll = false;
         if (index === 0) {
           v.waiting = false;
           v.fingerprint = digest(page);

@@ -3,19 +3,23 @@ import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { CodexAdapter } from '../agent/codex/adapter';
 import { ActiveRuns } from '../bot/active-runs';
 import { ChatModeCache } from '../bot/chat-mode-cache';
 import { PendingQueue } from '../bot/pending-queue';
-import { handleCardAction, type CardDispatchDeps } from '../card/dispatcher';
+import { handleCardAction, setUiTarget, type CardDispatchDeps } from '../card/dispatcher';
+import * as managed from '../card/managed';
+import { renderOmpUiRequestCard } from '../card/omp-ui';
 import { personalPreferences, PROJECT_ROOTS } from '../private-test';
 import { startProjectAccess } from '../project/access';
 import { LocalProjectCatalog } from '../project/catalog';
 import { stopLiveView } from '../project/live-view';
-import { requireRoute, routeToken } from '../project/routes';
+import { keyForRoute, requireRoute, routeForToken, routeToken } from '../project/routes';
 import { JsonProjectBindingStore } from '../project/store';
+import { historyFor } from '../session/history';
 import { SessionStore } from '../session/store';
+import { JsonTaskStore } from '../task/store';
 import { WorkspaceStore } from '../workspace/store';
 import { tryHandleCommand, type CommandContext } from './index';
 
@@ -31,7 +35,7 @@ const server = 'example-host';
 const dbDir = join(homedir(), '.codex');
 mkdirSync(dbDir, { recursive: true });
 
-function setup(host: string, name = '新项目') {
+function setup(host: string, name = '新项目', options?: { autoAuthorize: boolean }) {
   const local = host === 'local';
   const dir = mkdtempSync(join(homedir(), 'project-'));
   const root = local ? dir : '/workspace/' + name;
@@ -54,11 +58,18 @@ function setup(host: string, name = '新项目') {
   }
 
   snapshot(name);
-  startProjectAccess(owner, app, PROJECT_ROOTS);
+  startProjectAccess(owner, app, PROJECT_ROOTS, options);
   const list = vi.spyOn(CodexAdapter.prototype, 'listSessions').mockResolvedValue([
     { cwd: root, threadId: 'example', name: '旧会话', preview: '', status: 'idle', updatedAt: 1 },
   ]);
   vi.spyOn(CodexAdapter.prototype, 'listRecentSessions').mockResolvedValue([]);
+  const history = vi.spyOn(CodexAdapter.prototype, 'readHistory').mockResolvedValue({
+    cwd: root, threadId: 'example', status: 'idle', updatedAt: 1,
+    turns: [{ id: 'first', messages: [{ role: 'assistant', text: '项目内的回答' }] }],
+  });
+  const run = vi.spyOn(CodexAdapter.prototype, 'run').mockImplementation(() => {
+    throw new Error('Selecting a project must never launch Codex');
+  });
   const create = vi.fn();
   let message = 0;
   let card: any;
@@ -81,6 +92,7 @@ function setup(host: string, name = '新项目') {
     controls, channel, agent: new CodexAdapter({ privateTest: true }), pending: new PendingQueue(1, vi.fn()),
     chatModeCache, scope: dm, chatMode: 'p2p' as const, activeRuns: new ActiveRuns(),
     sessions: new SessionStore(join(dir, 'session.json')), workspaces: new WorkspaceStore(join(dir, 'workspaces.json')),
+    taskStore: new JsonTaskStore(join(dir, 'tasks.json')),
     projectBindings: new JsonProjectBindingStore(join(dir, 'bindings.json')), projectCatalog: new LocalProjectCatalog(controls.cfg),
   };
   const text = async (content: string) => tryHandleCommand({ ...ctx, msg: {
@@ -91,26 +103,176 @@ function setup(host: string, name = '新项目') {
     handleCardAction({ ...ctx, evt: {
       chatId, messageId: mid, operator: { openId: operator }, action,
     } as CardDispatchDeps['evt'] });
-  const select = (kind: string, route: string) => {
+  const choice = (kind: string, route: string) => {
+    const direct = card.body.elements.find((e: any) => e.tag === 'button' &&
+      e.behaviors[0].value.cmd === 'panel.' + kind && e.behaviors[0].value.arg.endsWith(':' + route));
+    if (direct) return { tag: 'button', value: direct.behaviors[0].value };
     const control = card.body.elements.find((e: any) => e.name === 'panel_' + kind);
     const option = control.options.find((o: any) => o.value.endsWith(':' + route)).value;
-    return click({ tag: 'select_static', name: control.name, value: control.behaviors[0].value, option });
+    return { tag: 'select_static', name: control.name, value: control.behaviors[0].value, option };
+  };
+  const select = (kind: string, route: string) => click(choice(kind, route));
+  const panelAction = (kind: string) => {
+    const button = card.body.elements.flatMap((e: any) => e.columns?.flatMap((c: any) => c.elements) ?? [e])
+      .find((e: any) => e.behaviors?.[0].value.cmd === 'panel.' + kind);
+    return { tag: 'button', value: button.behaviors[0].value };
   };
   const grant = () => ({ tag: 'button', value: card.body.elements.find((e: any) =>
     e.text?.content === '授权此项目').behaviors[0].value });
-  const open = async () => {
+  const projects = async () => {
     await text('项目');
     if (!local) await select('host', host);
+  };
+  const open = async () => {
+    await projects();
     await select('project', routeToken(cwd));
     return grant();
   };
-  return { ctx, snapshot, cwd, root, list, click, grant, open, create, text, select,
+  return { ctx, snapshot, cwd, root, list, history, run, click, grant, open, projects, create, text, select, choice, panelAction,
     json: () => JSON.stringify(card), card: () => card };
 }
 
 afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+describe.each(['local', server])('automatic Codex project access on %s', host => {
+  function automatic() {
+    const f = setup(host, '已有项目', { autoAuthorize: true });
+    onTestFinished(() => {
+      stopLiveView(f.ctx.channel);
+      historyFor(f.ctx.channel).close();
+    });
+    return f;
+  }
+
+  it('opens existing sessions for the owner without a grant prompt or an implicit task', async () => {
+    const f = automatic();
+    const { workspaces, sessions } = f.ctx;
+    await f.projects();
+    expect(f.json()).toContain('已有项目');
+    expect(f.json()).not.toMatch(/待授权|授权此项目|panel\.grant/);
+    expect(requireRoute(f.cwd)).toBe(f.cwd);
+    const project = f.choice('project', routeToken(f.cwd));
+    await f.click(project, 'ou_other');
+    expect(f.list).not.toHaveBeenCalled();
+    expect(workspaces.cwdFor(dm)).toBeUndefined();
+    await f.click(project);
+    expect(f.list).toHaveBeenCalledExactlyOnceWith(f.root);
+    expect(f.json()).toContain('旧会话');
+    expect(f.json()).toContain('新会话');
+    expect(f.json()).not.toMatch(/待授权|授权此项目|panel\.grant/);
+    expect(workspaces.isBrowsing(dm)).toBe(true);
+    expect(workspaces.remoteEnabled(dm, f.cwd)).toBe(false);
+    const chat = f.panelAction('chat');
+    await f.click(chat, 'ou_other');
+    expect(f.history).not.toHaveBeenCalled();
+    expect(sessions.resumeFor(dm, f.cwd)).toBeUndefined();
+    await f.click(chat);
+    expect(f.history).toHaveBeenCalledTimes(1);
+    expect(f.json()).toContain('项目内的回答');
+    expect(sessions.resumeFor(dm, f.cwd)).toBe('example');
+    expect(workspaces.isBrowsing(dm)).toBe(false);
+    expect(workspaces.remoteEnabled(dm, f.cwd)).toBe(host !== 'local');
+    expect(f.run).not.toHaveBeenCalled();
+    expect(f.create).not.toHaveBeenCalled();
+  });
+
+  it('refreshes additions and removals on the same card without eager session reads', async () => {
+    vi.useFakeTimers();
+    const f = automatic();
+    f.snapshot();
+    await f.projects();
+    expect(f.json()).not.toContain('已有项目');
+    expect(() => requireRoute(f.cwd)).toThrow();
+    f.snapshot('刚添加的项目');
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(f.json()).toContain('刚添加的项目');
+    expect(f.json()).not.toMatch(/待授权|授权此项目/);
+    expect(f.list).not.toHaveBeenCalled();
+    const token = routeToken(f.cwd);
+    const original = f.choice('project', token);
+    await f.click(original);
+    expect(f.json()).toContain('旧会话');
+    const chat = f.panelAction('chat');
+    f.snapshot();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(f.json()).not.toMatch(/刚添加的项目|旧会话|新会话/);
+    expect(routeForToken(token)).toBeUndefined();
+    expect(() => requireRoute(f.cwd)).toThrow();
+    await f.click(chat);
+    // Even the same desktop ID and root need a fresh selection after removal.
+    f.snapshot('刚添加的项目');
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(f.json()).toContain('刚添加的项目');
+    expect(routeToken(f.cwd)).not.toBe(token);
+    await f.click(original);
+    await f.click(chat);
+    expect(f.list).toHaveBeenCalledTimes(1);
+    expect(f.history).not.toHaveBeenCalled();
+    expect(f.ctx.sessions.getRaw(dm)).toBeUndefined();
+    expect(f.ctx.channel.send).toHaveBeenCalledOnce();
+  });
+
+  it('rejects old session buttons immediately when a different project replaces the same path', async () => {
+    const f = automatic();
+    await f.projects();
+    const oldToken = routeToken(f.cwd);
+    await f.select('project', oldToken);
+    const oldChat = f.panelAction('chat');
+    const oldCreate = f.panelAction('create');
+    f.snapshot('同目录新项目', randomUUID());
+    // Tap before the next background refresh would update the original card.
+    await f.click(oldChat);
+    expect(routeForToken(oldToken)).toBeUndefined();
+    expect(requireRoute(f.cwd)).toBe(f.cwd);
+    expect(routeToken(f.cwd)).not.toBe(oldToken);
+    expect(f.json()).not.toContain('旧会话');
+    await f.click(oldCreate);
+    expect(f.history).not.toHaveBeenCalled();
+    expect(f.ctx.sessions.getRaw(dm)).toBeUndefined();
+    expect(f.ctx.workspaces.remoteEnabled(dm, f.cwd)).toBe(false);
+    expect(f.list).toHaveBeenCalledTimes(1);
+    expect(f.json()).toContain('同目录新项目');
+    await f.select('project', routeToken(f.cwd));
+    expect(f.json()).toContain('旧会话');
+    expect(f.list).toHaveBeenCalledTimes(2);
+    expect(f.run).not.toHaveBeenCalled();
+  });
+
+  it('still requires one explicit owner decision on the matching sensitive-operation card', async () => {
+    const f = automatic();
+    await f.projects();
+    await f.select('project', routeToken(f.cwd));
+    await f.click(f.panelAction('chat'));
+    const { activeRuns, channel, taskStore, workspaces } = f.ctx;
+    const task = taskStore.create({ scope: dm, chatId: dm, projectKey: keyForRoute(f.cwd),
+      cwd: f.cwd, sourceMessageId: 'om_input', title: 'test', createdBy: owner });
+    taskStore.update(task.taskId, { status: 'waiting_approval', codexThreadId: 'example' });
+    const respond = vi.fn(() => true);
+    activeRuns.register(dm, {
+      events: (async function*() {})(), stop: async () => {}, waitForExit: async () => true, respondToUi: respond,
+    });
+    const update = vi.spyOn(managed, 'updateManagedCard').mockResolvedValue(undefined);
+    const id = 'om_approval';
+    setUiTarget(channel, id, { scope: dm, taskId: task.taskId, requestId: 'review', method: 'approval',
+      selectionVersion: workspaces.selectionVersion(dm), grant: workspaces.remoteGrant(dm, f.cwd) });
+    const card: any = renderOmpUiRequestCard({ id: 'review', method: 'approval', title: '确认命令',
+      message: 'pwd', decisions: ['accept', 'decline'] }, dm);
+    const value = card.body.elements.at(-1).columns[0].elements[0].behaviors[0].value;
+    const action = { tag: 'button', value };
+    await f.click(action, 'ou_other', id);
+    await f.click(action, owner, 'om_copy');
+    await f.click({ ...action, value: { ...value, action: 'acceptForSession' } }, owner, id);
+    expect(respond).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    await f.click(action, owner, id);
+    await f.click(action, owner, id);
+    expect(respond).toHaveBeenCalledExactlyOnceWith('review', { decision: 'accept' });
+    expect(update).toHaveBeenCalledOnce();
+    await taskStore.flush();
+  });
 });
 
 describe('owner authorization from the project panel', () => {
@@ -214,7 +376,8 @@ describe('owner authorization from the project panel', () => {
     await select('project', routeToken(cwd));
     expect(json()).toContain('暂时无法核对完整目录');
     expect(json()).not.toContain('授权此项目');
-    const retry = card().body.elements.find((e: any) => e.text?.content === '刷新');
+    const retry = card().body.elements.flatMap((e: any) => e.columns?.map((c: any) => c.elements[0]) ?? [])
+      .find((e: any) => e.text?.content === '刷新');
     await click({ tag: 'button', value: { ...retry.behaviors[0].value, cmd: 'panel.grant' } });
     expect(() => requireRoute(cwd)).toThrow();
     stopLiveView(ctx.channel);
